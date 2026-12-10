@@ -3,7 +3,7 @@
 package dev.brahmkshatriya.webview
 
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
+import kotlinx.coroutines.suspendCancellableCoroutine
 import platform.Foundation.NSDate
 import platform.Foundation.NSHTTPCookie
 import platform.Foundation.NSHTTPCookieDomain
@@ -30,8 +30,10 @@ internal class AppleCookieStore(
     override suspend fun set(url: String, cookie: WebViewCookie) {
         val target = NSURL.URLWithString(url) ?: error("Invalid URL: $url")
         val native = cookie.toNativeCookie(target)
-        suspendCoroutine<Unit> { continuation ->
-            store.setCookie(native) { continuation.resume(Unit) }
+        suspendCancellableCoroutine { continuation ->
+            store.setCookie(native) {
+                if (continuation.isActive) continuation.resume(Unit)
+            }
         }
     }
 
@@ -51,15 +53,17 @@ internal class AppleCookieStore(
     }
 
     private suspend fun allNativeCookies(): List<NSHTTPCookie> =
-        suspendCoroutine { continuation ->
+        suspendCancellableCoroutine { continuation ->
             store.getAllCookies { cookies ->
-                continuation.resume(cookies.orEmpty().filterIsInstance<NSHTTPCookie>())
+                if (continuation.isActive) continuation.resume(cookies.orEmpty().filterIsInstance<NSHTTPCookie>())
             }
         }
 
     private suspend fun deleteNative(cookie: NSHTTPCookie): Unit =
-        suspendCoroutine { continuation ->
-            store.deleteCookie(cookie) { continuation.resume(Unit) }
+        suspendCancellableCoroutine { continuation ->
+            store.deleteCookie(cookie) {
+                if (continuation.isActive) continuation.resume(Unit)
+            }
         }
 }
 

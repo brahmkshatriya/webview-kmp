@@ -1,3 +1,5 @@
+@file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
+
 plugins {
     kotlin("multiplatform")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -18,7 +20,7 @@ kotlin {
         compileSdk = androidCompileSdk
         minSdk = androidMinSdk
     }
-    js { browser() }
+    wasmJs { browser() }
     iosArm64()
     iosSimulatorArm64()
     macosX64()
@@ -40,7 +42,7 @@ kotlin {
             }
         }
         androidMain.dependencies { api(project(":webview-android")) }
-        jsMain.dependencies { api(project(":webview-js")) }
+        wasmJsMain.dependencies { api(project(":webview-web")) }
         mingwX64Main.dependencies { api(project(":webview-windows")) }
 
         val iosMain = create("iosMain") {

@@ -12,11 +12,13 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import platform.CoreGraphics.CGRectMake
+import platform.Foundation.HTTPMethod
 import platform.Foundation.NSError
 import platform.Foundation.NSMutableURLRequest
 import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSUUID
 import platform.Foundation.NSURL
+import platform.Foundation.allHTTPHeaderFields
 import platform.Foundation.setValue
 import platform.UIKit.UIApplication
 import platform.WebKit.WKAudiovisualMediaTypeAll
@@ -96,15 +98,18 @@ public class SystemWebViewController public constructor(
 
     init {
         config.initialUrl?.takeIf(String::isNotBlank)?.let { url ->
-            pendingCommands += { it.loadRequest(request(url, emptyMap())) }
+            val initialHeaders = config.initialHeaders.toMap()
+            pendingCommands += { it.loadRequest(request(url, initialHeaders)) }
         }
     }
 
     override fun loadUrl(url: String, headers: Map<String, String>): Unit {
         require(url.isNotBlank()) { "URL must not be blank" }
+        validateWebViewRequestHeaders(headers)
+        val headerCopy = headers.toMap()
         withView { view ->
             mutableStates.value = state.copy(url = url, isLoading = true, progress = 0f, error = null)
-            view.loadRequest(request(url, headers))
+            view.loadRequest(request(url, headerCopy))
         }
     }
 
@@ -246,11 +251,22 @@ public class SystemWebViewController public constructor(
 
     internal fun decideNavigation(action: WKNavigationAction): WebViewNavigationDecision {
         val url = action.request.URL?.absoluteString ?: return WebViewNavigationDecision.Allow
+        val requestHeaders =
+            action.request.allHTTPHeaderFields
+                .orEmpty()
+                .entries
+                .mapNotNull { (key, value) ->
+                    val name = key as? String ?: return@mapNotNull null
+                    val headerValue = value as? String ?: return@mapNotNull null
+                    name to headerValue
+                }
+                .toMap()
         val request =
             WebViewNavigationRequest(
                 url = url,
-                method = "GET",
+                method = action.request.HTTPMethod ?: "GET",
                 isMainFrame = action.targetFrame?.mainFrame ?: true,
+                headers = requestHeaders,
             )
         return config.navigationHandler?.decide(request) ?: WebViewNavigationDecision.Allow
     }

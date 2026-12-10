@@ -3,13 +3,12 @@ package dev.brahmkshatriya.webview
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
-import android.webkit.ValueCallback
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 internal class AndroidCookieStore(
     private val managerProvider: () -> CookieManager? = { CookieManager.getInstance() },
@@ -46,28 +45,30 @@ internal class AndroidCookieStore(
             cookie.copy(value = "", expiresAtMillis = 0L).toSetCookieValue(maxAgeSeconds = 0),
         )
 
-    override suspend fun clear(): Unit = suspendCoroutine { continuation ->
+    override suspend fun clear(): Unit = suspendCancellableCoroutine { continuation ->
         runOnMain {
             val manager = manager()
             manager.removeAllCookies {
                 manager.flush()
-                continuation.resume(Unit)
+                if (continuation.isActive) continuation.resume(Unit)
             }
         }
     }
 
-    private suspend fun setRaw(url: String, value: String): Unit = suspendCoroutine { continuation ->
+    private suspend fun setRaw(url: String, value: String): Unit = suspendCancellableCoroutine { continuation ->
         runOnMain {
             val manager = manager()
-            manager.setCookie(url, value, ValueCallback<Boolean> {
+            manager.setCookie(url, value) {
                 manager.flush()
-                continuation.resume(Unit)
-            })
+                if (continuation.isActive) continuation.resume(Unit)
+            }
         }
     }
 
-    private suspend fun <T> onMain(block: () -> T): T = suspendCoroutine { continuation ->
-        runOnMain { continuation.resume(block()) }
+    private suspend fun <T> onMain(block: () -> T): T = suspendCancellableCoroutine { continuation ->
+        runOnMain {
+            if (continuation.isActive) continuation.resume(block())
+        }
     }
 
     private fun runOnMain(block: () -> Unit) {

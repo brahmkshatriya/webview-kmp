@@ -24,10 +24,10 @@ jobs:
             runner: ubuntu-24.04
             android: true
             tasks: ':webview-core:compileAndroidMain :webview-android:compileAndroidMain :webview-compose:compileAndroidMain'
-          - id: js
-            name: JavaScript
+          - id: wasm-js
+            name: Web (WasmJs)
             runner: ubuntu-24.04
-            tasks: ':webview-core:compileKotlinJs :webview-js:compileKotlinJs :webview-compose:compileKotlinJs'
+            tasks: ':webview-core:compileKotlinWasmJs :webview-web:compileKotlinWasmJs :webview-compose:compileKotlinWasmJs'
           - id: linux-x64
             name: Linux x64
             runner: ubuntu-24.04
@@ -138,7 +138,7 @@ jobs:
             :webview-compose:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-android:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-ios:publishKotlinMultiplatformPublicationToReleaseShardRepository \
-            :webview-js:publishKotlinMultiplatformPublicationToReleaseShardRepository \
+            :webview-web:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-linux:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-macos:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-windows:publishKotlinMultiplatformPublicationToReleaseShardRepository

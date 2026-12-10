@@ -16,7 +16,8 @@ kotlin {
         minSdk = androidMinSdk
         withHostTest {}
     }
-    js { browser() }
+    @OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
+    wasmJs { browser() }
     iosArm64()
     iosSimulatorArm64()
     macosX64()

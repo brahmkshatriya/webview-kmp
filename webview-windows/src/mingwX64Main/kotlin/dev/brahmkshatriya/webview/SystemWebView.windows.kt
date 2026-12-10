@@ -27,6 +27,7 @@ import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_is_loading
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_is_ready
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_navigate
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_navigate_html
+import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_navigate_with_headers
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_pointer_button
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_pointer_motion
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_post_message
@@ -47,10 +48,13 @@ import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_key
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.StableRef
+import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.asStableRef
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.set
 import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
 import kotlinx.coroutines.flow.Flow
@@ -65,10 +69,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import kotlin.coroutines.Continuation
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
 
 /** Windows system WebView provider backed by the installed Evergreen WebView2 Runtime. */
 public object SystemWebViewBackend : WebViewBackendProvider {
@@ -76,6 +80,7 @@ public object SystemWebViewBackend : WebViewBackendProvider {
     override val displayName: String = "Windows WebView2"
     override val capabilities: WebViewCapabilities =
         WebViewCapabilities.of(
+            WebViewCapability.CustomRequestHeaders,
             WebViewCapability.CustomUserAgent,
             WebViewCapability.JavaScriptEvaluation,
             WebViewCapability.CrossOriginJavaScriptEvaluation,
@@ -149,7 +154,8 @@ public class SystemWebViewController public constructor(
             }
         }
         config.initialUrl?.takeIf(String::isNotBlank)?.let { url ->
-            pendingCommands += { view -> ktn_webview2_navigate(view, url) }
+            val initialHeaders = config.initialHeaders.toMap()
+            pendingCommands += { view -> navigateNative(view, url, initialHeaders) }
             mutableStates.value = WebViewState(url = url, isLoading = true, progress = 0f)
         }
     }
@@ -157,11 +163,10 @@ public class SystemWebViewController public constructor(
     override fun loadUrl(url: String, headers: Map<String, String>): Unit {
         checkOpen()
         require(url.isNotBlank()) { "URL must not be blank" }
-        require(headers.isEmpty()) {
-            "Custom request headers are not supported by the Windows WebView2 backend"
-        }
+        validateWebViewRequestHeaders(headers)
+        val headerCopy = headers.toMap()
         mutableStates.value = state.copy(url = url, isLoading = true, progress = 0f, error = null)
-        submit { view -> ktn_webview2_navigate(view, url) }
+        submit { view -> navigateNative(view, url, headerCopy) }
     }
 
     override fun loadHtml(html: String, baseUrl: String?): Unit {
@@ -295,7 +300,7 @@ public class SystemWebViewController public constructor(
 
         private suspend fun awaitCookieCall(
             call: (CPointer<KtnWebView2>, COpaquePointer?) -> Unit,
-        ): String? = suspendCoroutine { continuation ->
+        ): String? = suspendCancellableCoroutine { continuation ->
             checkOpen()
             submit { view ->
                 val ref = StableRef.create(CookieContinuation(continuation))
@@ -454,6 +459,7 @@ public class SystemWebViewController public constructor(
         url: String,
         isRedirect: Boolean,
         isUserInitiated: Boolean,
+        headers: Map<String, String> = emptyMap(),
     ): WebViewNavigationDecision =
         config.navigationHandler?.decide(
             WebViewNavigationRequest(
@@ -462,11 +468,32 @@ public class SystemWebViewController public constructor(
                 isMainFrame = true,
                 isRedirect = isRedirect,
                 hasUserGesture = isUserInitiated,
+                headers = headers,
             ),
         ) ?: WebViewNavigationDecision.Allow
 
     internal fun receiveMessage(data: String): Unit {
         mutableMessages.tryEmit(WebViewMessage(data = data, url = state.url))
+    }
+
+    private fun navigateNative(
+        view: CPointer<KtnWebView2>,
+        url: String,
+        headers: Map<String, String>,
+    ): Unit {
+        if (headers.isEmpty()) {
+            ktn_webview2_navigate(view, url)
+            return
+        }
+        memScoped {
+            val names = allocArray<CPointerVar<ByteVar>>(headers.size)
+            val values = allocArray<CPointerVar<ByteVar>>(headers.size)
+            headers.entries.forEachIndexed { index, (name, value) ->
+                names[index] = name.cstr.getPointer(this)
+                values[index] = value.cstr.getPointer(this)
+            }
+            ktn_webview2_navigate_with_headers(view, url, names, values, headers.size)
+        }
     }
 
     private fun submit(command: (CPointer<KtnWebView2>) -> Unit): Unit {
@@ -512,7 +539,7 @@ private class JavaScriptCallback(
 )
 
 private class CookieContinuation(
-    val continuation: Continuation<String?>,
+    val continuation: CancellableContinuation<String?>,
 )
 
 private fun onWebView2StateChanged(userData: COpaquePointer?): Unit {
@@ -524,20 +551,33 @@ private fun onNavigationDecision(
     url: CPointer<ByteVar>?,
     isRedirect: Int,
     isUserInitiated: Int,
+    headersJson: CPointer<ByteVar>?,
 ): Int {
     val controller = userData?.asStableRef<SystemWebViewController>()?.get() ?: return 0
     val requestUrl = url?.toKString() ?: return 0
+    val parsedHeaders = parseNavigationHeadersJson(headersJson?.toKString())
     return when (
         controller.decideNavigation(
             url = requestUrl,
             isRedirect = isRedirect != 0,
             isUserInitiated = isUserInitiated != 0,
+            headers = parsedHeaders,
         )
     ) {
         WebViewNavigationDecision.Allow -> 0
         WebViewNavigationDecision.Cancel -> 1
         WebViewNavigationDecision.OpenExternally -> 2
     }
+}
+
+private fun parseNavigationHeadersJson(raw: String?): Map<String, String> {
+    if (raw.isNullOrBlank()) return emptyMap()
+    return runCatching {
+        Json.parseToJsonElement(raw).jsonObject.mapNotNull { (key, value) ->
+            val content = value.jsonPrimitive.contentOrNull ?: return@mapNotNull null
+            key to content
+        }.toMap()
+    }.getOrDefault(emptyMap())
 }
 
 private fun onWebMessage(
@@ -573,6 +613,7 @@ private fun onCookieResult(
     val continuation = stableRef.get().continuation
     val text = value?.toKString()
     stableRef.dispose()
+    if (!continuation.isActive) return
     if (success != 0) continuation.resume(text)
     else continuation.resumeWithException(IllegalStateException(text ?: "Cookie operation failed"))
 }

@@ -17,6 +17,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 
 class BrowserPageSessionIntegrationTest {
     @Test
@@ -66,6 +67,13 @@ private suspend fun verifyPageSession(session: BrowserPageSession) {
 
     verifyWebViewControllerContract(harness)
     withHeaderEchoServer { baseUrl ->
+        val initUrl = "$baseUrl/init-header"
+        session.initialize(initUrl, mapOf("X-WebView-Test" to "INIT-OK"))
+        awaitPage(session) { it.url == initUrl && !it.isLoading }
+        assertEquals(
+            JavaScriptResult.Value("\"INIT-OK\""),
+            session.evaluateJavaScript("document.body.textContent"),
+        )
         verifyCustomRequestHeadersContract(harness, baseUrl)
     }
     withCookieEchoServer { baseUrl ->
@@ -158,7 +166,7 @@ private suspend fun awaitPage(
     var last = session.snapshot()
     repeat(100) {
         if (predicate(last)) return last
-        delay(50)
+        delay(50.milliseconds)
         last = session.snapshot()
     }
     error("Timed out waiting for page state; last=$last")
@@ -264,7 +272,7 @@ HTTPServer(("127.0.0.1", $port), Handler).serve_forever()
                 "echo $! >${testShellQuote(pidFile)})",
         ) == 0,
     ) { "Could not launch header echo server" }
-    delay(150)
+    delay(150.milliseconds)
     try {
         block("http://127.0.0.1:$port")
     } finally {
@@ -310,7 +318,7 @@ HTTPServer(("127.0.0.1", $port), Handler).serve_forever()
                 "echo $! >${testShellQuote(pidFile)})",
         ) == 0,
     ) { "Could not launch cookie echo server" }
-    delay(150)
+    delay(150.milliseconds)
     try {
         block("http://localhost:$port")
     } finally {

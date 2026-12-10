@@ -22,6 +22,8 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
+#include <vector>
 
 struct KtnWpeWebView {
     WPEDisplay *display = nullptr;
@@ -49,6 +51,7 @@ struct KtnWpeWebView {
     int debug_width = 0;
     int debug_height = 0;
     std::string pending_uri;
+    std::vector<std::pair<std::string, std::string>> pending_headers;
     char error[512] = {};
 };
 
@@ -367,6 +370,42 @@ static gboolean ktn_wpe_webview_load_failed(
     return FALSE;
 }
 
+struct KtnWpeHeaderJsonBuilder {
+    std::string json = "{";
+    bool first = true;
+};
+
+static void ktn_wpe_append_header_json(const char *name, const char *value, gpointer user_data) {
+    if (!name || !name[0] || !user_data) return;
+    auto *builder = static_cast<KtnWpeHeaderJsonBuilder *>(user_data);
+    if (!builder->first) builder->json += ',';
+    builder->first = false;
+    builder->json += ktn_wpe_json_string(name);
+    builder->json += ':';
+    builder->json += ktn_wpe_json_string(value ? value : "");
+}
+
+static void ktn_wpe_webview_load_uri_now(
+    KtnWpeWebView *view,
+    const std::string &uri,
+    const std::vector<std::pair<std::string, std::string>> &headers
+) {
+    if (!view || !view->web_view || uri.empty()) return;
+    if (headers.empty()) {
+        webkit_web_view_load_uri(view->web_view, uri.c_str());
+        return;
+    }
+    WebKitURIRequest *request = webkit_uri_request_new(uri.c_str());
+    SoupMessageHeaders *req_headers = webkit_uri_request_get_http_headers(request);
+    for (const auto &entry : headers) {
+        if (!entry.first.empty()) {
+            soup_message_headers_replace(req_headers, entry.first.c_str(), entry.second.c_str());
+        }
+    }
+    webkit_web_view_load_request(view->web_view, request);
+    g_object_unref(request);
+}
+
 static gboolean ktn_wpe_webview_decide_policy(
     WebKitWebView *,
     WebKitPolicyDecision *decision,
@@ -388,13 +427,20 @@ static gboolean ktn_wpe_webview_decide_policy(
     if (!url || !url[0]) return FALSE;
     const char *method = request ? webkit_uri_request_get_http_method(request) : nullptr;
     const char *frame_name = action ? webkit_navigation_action_get_frame_name(action) : nullptr;
+    KtnWpeHeaderJsonBuilder header_builder;
+    SoupMessageHeaders *req_headers = request ? webkit_uri_request_get_http_headers(request) : nullptr;
+    if (req_headers) {
+        soup_message_headers_foreach(req_headers, ktn_wpe_append_header_json, &header_builder);
+    }
+    header_builder.json += '}';
     const int result = view->navigation_callback(
         view->navigation_user_data,
         url,
         method && method[0] ? method : "GET",
         !frame_name || !frame_name[0],
         action && webkit_navigation_action_is_redirect(action),
-        action && webkit_navigation_action_is_user_gesture(action)
+        action && webkit_navigation_action_is_user_gesture(action),
+        header_builder.json.c_str()
     );
     if (result == 0) {
         webkit_policy_decision_use(decision);
@@ -872,8 +918,11 @@ int ktn_wpe_webview_render(
         }
     }
     if (!view->pending_uri.empty()) {
-        webkit_web_view_load_uri(view->web_view, view->pending_uri.c_str());
+        const std::string uri = std::move(view->pending_uri);
+        const std::vector<std::pair<std::string, std::string>> headers = std::move(view->pending_headers);
         view->pending_uri.clear();
+        view->pending_headers.clear();
+        ktn_wpe_webview_load_uri_now(view, uri, headers);
     }
 
     for (int iteration = 0; iteration < 64; ++iteration) {
@@ -924,9 +973,11 @@ int ktn_wpe_webview_render_pixels(KtnWpeWebView *, void *, int, int, int, float)
 void ktn_wpe_webview_load_uri(KtnWpeWebView *view, const char *uri) {
     if (!view || !view->web_view || !uri || !uri[0]) return;
     view->error[0] = '\0';
+    view->pending_headers.clear();
     if (view->width <= 1 || view->height <= 1) {
         view->pending_uri = uri;
     } else {
+        view->pending_uri.clear();
         webkit_web_view_load_uri(view->web_view, uri);
     }
 }
@@ -939,20 +990,27 @@ void ktn_wpe_webview_load_uri_with_headers(
     int header_count
 ) {
     if (!view || !view->web_view || !uri || !uri[0]) return;
-    if (header_count <= 0) {
+    std::vector<std::pair<std::string, std::string>> headers;
+    for (int index = 0; index < header_count; ++index) {
+        const char *name = header_names ? header_names[index] : nullptr;
+        const char *value = header_values ? header_values[index] : nullptr;
+        if (name && name[0] && value) {
+            headers.emplace_back(name, value);
+        }
+    }
+    if (headers.empty()) {
         ktn_wpe_webview_load_uri(view, uri);
         return;
     }
     view->error[0] = '\0';
-    WebKitURIRequest *request = webkit_uri_request_new(uri);
-    SoupMessageHeaders *headers = webkit_uri_request_get_http_headers(request);
-    for (int index = 0; index < header_count; ++index) {
-        const char *name = header_names ? header_names[index] : nullptr;
-        const char *value = header_values ? header_values[index] : nullptr;
-        if (name && name[0] && value) soup_message_headers_replace(headers, name, value);
+    if (view->width <= 1 || view->height <= 1) {
+        view->pending_uri = uri;
+        view->pending_headers = std::move(headers);
+    } else {
+        view->pending_uri.clear();
+        view->pending_headers.clear();
+        ktn_wpe_webview_load_uri_now(view, uri, headers);
     }
-    webkit_web_view_load_request(view->web_view, request);
-    g_object_unref(request);
 }
 
 void ktn_wpe_webview_load_html(
@@ -962,6 +1020,8 @@ void ktn_wpe_webview_load_html(
 ) {
     if (!view || !view->web_view || !html) return;
     view->error[0] = '\0';
+    view->pending_uri.clear();
+    view->pending_headers.clear();
     webkit_web_view_load_html(view->web_view, html, base_uri && base_uri[0] ? base_uri : nullptr);
 }
 

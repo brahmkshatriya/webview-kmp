@@ -115,14 +115,19 @@ public class SystemWebViewController public constructor(
 
     init {
         config.initialUrl?.takeIf(String::isNotBlank)?.let { url ->
-            pendingCommands += { it.loadUrl(url) }
+            val initialHeaders = config.initialHeaders.toMap()
+            pendingCommands += { view ->
+                if (initialHeaders.isEmpty()) view.loadUrl(url) else view.loadUrl(url, initialHeaders)
+            }
         }
     }
 
     override fun loadUrl(url: String, headers: Map<String, String>): Unit {
         require(url.isNotBlank()) { "URL must not be blank" }
+        validateWebViewRequestHeaders(headers)
+        val headerCopy = headers.toMap()
         withView { view ->
-            if (headers.isEmpty()) view.loadUrl(url) else view.loadUrl(url, headers)
+            if (headerCopy.isEmpty()) view.loadUrl(url) else view.loadUrl(url, headerCopy)
         }
     }
 
@@ -276,6 +281,7 @@ public class SystemWebViewController public constructor(
                         isMainFrame = request.isForMainFrame,
                         isRedirect = request.isRedirect,
                         hasUserGesture = request.hasGesture(),
+                        headers = request.requestHeaders?.toMap().orEmpty(),
                     ),
                 )
 
@@ -379,7 +385,7 @@ private class AndroidMessageBridge(
     private val onMessage: (String) -> Unit,
 ) {
     @JavascriptInterface
-    public fun postMessage(data: String): Unit = onMessage(data)
+    fun postMessage(data: String): Unit = onMessage(data)
 }
 
 @Composable

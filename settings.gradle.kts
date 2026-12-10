@@ -34,7 +34,7 @@ include(
     ":webview-compose",
     ":webview-android",
     ":webview-ios",
-    ":webview-js",
+    ":webview-web",
     ":webview-linux",
     ":webview-macos",
     ":webview-windows",

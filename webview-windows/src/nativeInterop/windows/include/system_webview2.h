@@ -14,7 +14,8 @@ typedef int (*KtnWebView2NavigationCallback)(
     void *user_data,
     const char *url,
     int is_redirect,
-    int is_user_initiated
+    int is_user_initiated,
+    const char *headers_json
 );
 typedef void (*KtnWebView2MessageCallback)(
     void *user_data,
@@ -51,6 +52,13 @@ int ktn_webview2_render_pixels(
     int stride
 );
 void ktn_webview2_navigate(KtnWebView2 *view, const char *url);
+void ktn_webview2_navigate_with_headers(
+    KtnWebView2 *view,
+    const char *url,
+    const char *const *header_names,
+    const char *const *header_values,
+    int header_count
+);
 void ktn_webview2_navigate_html(KtnWebView2 *view, const char *html);
 void ktn_webview2_reload(KtnWebView2 *view);
 void ktn_webview2_stop(KtnWebView2 *view);

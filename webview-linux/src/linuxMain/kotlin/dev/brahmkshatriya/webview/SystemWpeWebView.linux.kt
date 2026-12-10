@@ -49,7 +49,6 @@ import kotlinx.cinterop.StableRef
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.asStableRef
 import kotlinx.cinterop.cstr
-import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.set
 import kotlinx.cinterop.staticCFunction
@@ -67,10 +66,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import kotlin.coroutines.Continuation
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
 import platform.posix.getenv
 import platform.posix.system
 
@@ -136,16 +135,19 @@ public class SystemWebViewController public constructor(
 
     init {
         config.initialUrl?.takeIf(String::isNotBlank)?.let { url ->
+            val initialHeaders = config.initialHeaders.toMap()
             mutableStates.value = WebViewState(url = url, isLoading = true)
-            pendingCommands += { view -> ktn_wpe_webview_load_uri(view, url) }
+            pendingCommands += { view -> loadUrlNative(view, url, initialHeaders) }
         }
     }
 
     override fun loadUrl(url: String, headers: Map<String, String>): Unit {
         checkOpen()
         require(url.isNotBlank()) { "URL must not be blank" }
+        validateWebViewRequestHeaders(headers)
+        val headerCopy = headers.toMap()
         mutableStates.value = state.copy(url = url, isLoading = true, progress = 0f, error = null)
-        submit { view -> loadUrlNative(view, url, headers) }
+        submit { view -> loadUrlNative(view, url, headerCopy) }
     }
 
     override fun loadHtml(html: String, baseUrl: String?): Unit {
@@ -289,7 +291,7 @@ public class SystemWebViewController public constructor(
 
         private suspend fun awaitCookieCall(
             call: (CPointer<KtnWpeWebView>, COpaquePointer?) -> Unit,
-        ): String? = suspendCoroutine { continuation ->
+        ): String? = suspendCancellableCoroutine { continuation ->
             checkOpen()
             submit { view ->
                 val ref = StableRef.create(CookieContinuation(continuation))
@@ -512,7 +514,7 @@ private class NavigationCallback(
 )
 
 private class CookieContinuation(
-    val continuation: Continuation<String?>,
+    val continuation: CancellableContinuation<String?>,
 )
 
 private fun onNavigationDecision(
@@ -522,9 +524,11 @@ private fun onNavigationDecision(
     isMainFrame: Int,
     isRedirect: Int,
     hasUserGesture: Int,
+    headersJson: CPointer<ByteVar>?,
 ): Int {
     val callback = userData?.asStableRef<NavigationCallback>()?.get() ?: return 0
     val requestUrl = url?.toKString() ?: return 0
+    val parsedHeaders = parseNavigationHeadersJson(headersJson?.toKString())
     val decision =
         callback.handler.decide(
             WebViewNavigationRequest(
@@ -533,6 +537,7 @@ private fun onNavigationDecision(
                 isMainFrame = isMainFrame != 0,
                 isRedirect = isRedirect != 0,
                 hasUserGesture = hasUserGesture != 0,
+                headers = parsedHeaders,
             ),
         )
     return when (decision) {
@@ -540,6 +545,16 @@ private fun onNavigationDecision(
         WebViewNavigationDecision.Cancel -> 1
         WebViewNavigationDecision.OpenExternally -> 2
     }
+}
+
+private fun parseNavigationHeadersJson(raw: String?): Map<String, String> {
+    if (raw.isNullOrBlank()) return emptyMap()
+    return runCatching {
+        Json.parseToJsonElement(raw).jsonObject.mapNotNull { (key, value) ->
+            val content = value.jsonPrimitive.contentOrNull ?: return@mapNotNull null
+            key to content
+        }.toMap()
+    }.getOrDefault(emptyMap())
 }
 
 private fun onWebMessage(
@@ -575,6 +590,7 @@ private fun onCookieResult(
     val continuation = stableRef.get().continuation
     val text = value?.toKString()
     stableRef.dispose()
+    if (!continuation.isActive) return
     if (success != 0) continuation.resume(text)
     else continuation.resumeWithException(IllegalStateException(text ?: "Cookie operation failed"))
 }

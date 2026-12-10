@@ -363,6 +363,37 @@ std::string json_string(const std::string &value) {
     return output;
 }
 
+std::string serialize_request_headers(ICoreWebView2HttpRequestHeaders *headers) {
+    if (!headers) return "{}";
+    ICoreWebView2HttpHeadersCollectionIterator *iterator = nullptr;
+    if (FAILED(headers->GetIterator(&iterator)) || !iterator) return "{}";
+
+    std::string json = "{";
+    bool first = true;
+    BOOL has_current = FALSE;
+    while (SUCCEEDED(iterator->get_HasCurrentHeader(&has_current)) && has_current) {
+        LPWSTR name = nullptr;
+        LPWSTR value = nullptr;
+        if (SUCCEEDED(iterator->GetCurrentHeader(&name, &value))) {
+            const std::string utf8_name = wide_to_utf8(name);
+            if (!utf8_name.empty()) {
+                if (!first) json += ',';
+                first = false;
+                json += json_string(utf8_name);
+                json += ':';
+                json += json_string(wide_to_utf8(value));
+            }
+        }
+        if (name) CoTaskMemFree(name);
+        if (value) CoTaskMemFree(value);
+        BOOL has_next = FALSE;
+        if (FAILED(iterator->MoveNext(&has_next)) || !has_next) break;
+    }
+    json += '}';
+    iterator->Release();
+    return json;
+}
+
 class GetCookiesHandler final : public ComHandlerBase<ICoreWebView2GetCookiesCompletedHandler> {
 public:
     GetCookiesHandler(KtnWebView2CookieCallback callback, void *user_data)
@@ -685,16 +716,21 @@ public:
                         LPWSTR uri = nullptr;
                         BOOL redirected = FALSE;
                         BOOL user_initiated = FALSE;
+                        ICoreWebView2HttpRequestHeaders *request_headers = nullptr;
                         args->get_Uri(&uri);
                         args->get_IsRedirected(&redirected);
                         args->get_IsUserInitiated(&user_initiated);
+                        args->get_RequestHeaders(&request_headers);
                         const std::string utf8_uri = wide_to_utf8(uri);
                         if (uri) CoTaskMemFree(uri);
+                        const std::string headers_json = serialize_request_headers(request_headers);
+                        if (request_headers) request_headers->Release();
                         const int decision = value.navigation_callback(
                             value.navigation_user_data,
                             utf8_uri.c_str(),
                             redirected != FALSE,
-                            user_initiated != FALSE
+                            user_initiated != FALSE,
+                            headers_json.c_str()
                         );
                         if (decision != 0) {
                             args->put_Cancel(TRUE);
@@ -1170,6 +1206,80 @@ extern "C" void ktn_webview2_navigate(KtnWebView2 *view, const char *url) {
     const std::wstring wide = utf8_to_wide(url);
     if (wide.empty()) return;
     fail_operation(state, "Navigate", state->webview->Navigate(wide.c_str()));
+}
+
+extern "C" void ktn_webview2_navigate_with_headers(
+    KtnWebView2 *view,
+    const char *url,
+    const char *const *header_names,
+    const char *const *header_values,
+    int header_count
+) {
+    if (header_count <= 0) {
+        ktn_webview2_navigate(view, url);
+        return;
+    }
+    const auto state = state_of(view);
+    if (!state || !state->webview || !state->environment || state->closed) return;
+    const std::wstring wide_url = utf8_to_wide(url);
+    if (wide_url.empty()) return;
+
+    std::wstring wide_headers;
+    for (int index = 0; index < header_count; ++index) {
+        const char *name = header_names ? header_names[index] : nullptr;
+        const char *value = header_values ? header_values[index] : nullptr;
+        if (!name || !*name || !value) continue;
+        const std::wstring wide_name = utf8_to_wide(name);
+        if (wide_name.empty()) continue;
+        const std::wstring wide_value = utf8_to_wide(value);
+        wide_headers += wide_name;
+        wide_headers += L": ";
+        wide_headers += wide_value;
+        wide_headers += L"\r\n";
+    }
+    if (wide_headers.empty()) {
+        ktn_webview2_navigate(view, url);
+        return;
+    }
+
+    ICoreWebView2Environment2 *env2 = nullptr;
+    HRESULT result = state->environment->QueryInterface(
+        IID_ICoreWebView2Environment2,
+        reinterpret_cast<void **>(&env2)
+    );
+    if (FAILED(result) || !env2) {
+        fail_operation(state, "QueryInterface(ICoreWebView2Environment2)", result);
+        return;
+    }
+
+    ICoreWebView2_2 *webview2 = nullptr;
+    result = state->webview->QueryInterface(
+        IID_ICoreWebView2_2,
+        reinterpret_cast<void **>(&webview2)
+    );
+    if (FAILED(result) || !webview2) {
+        env2->Release();
+        fail_operation(state, "QueryInterface(ICoreWebView2_2)", result);
+        return;
+    }
+
+    ICoreWebView2WebResourceRequest *request = nullptr;
+    result = env2->CreateWebResourceRequest(
+        wide_url.c_str(),
+        L"GET",
+        nullptr,
+        wide_headers.c_str(),
+        &request
+    );
+    if (SUCCEEDED(result) && request) {
+        result = webview2->NavigateWithWebResourceRequest(request);
+        fail_operation(state, "NavigateWithWebResourceRequest", result);
+    } else {
+        fail_operation(state, "CreateWebResourceRequest", result);
+    }
+    if (request) request->Release();
+    webview2->Release();
+    env2->Release();
 }
 
 extern "C" void ktn_webview2_navigate_html(KtnWebView2 *view, const char *html) {

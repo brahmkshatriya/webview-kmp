@@ -54,10 +54,10 @@ jobs:
             runner: ubuntu-24.04
             android: true
             tasks: ':webview-core:publishAndroidPublicationToReleaseShardRepository :webview-android:publishAndroidPublicationToReleaseShardRepository :webview-compose:publishAndroidPublicationToReleaseShardRepository'
-          - id: js
-            name: JavaScript
+          - id: wasm-js
+            name: Web (WasmJs)
             runner: ubuntu-24.04
-            tasks: ':webview-core:publishJsPublicationToReleaseShardRepository :webview-js:publishJsPublicationToReleaseShardRepository :webview-compose:publishJsPublicationToReleaseShardRepository'
+            tasks: ':webview-core:publishWasmJsPublicationToReleaseShardRepository :webview-web:publishWasmJsPublicationToReleaseShardRepository :webview-compose:publishWasmJsPublicationToReleaseShardRepository'
           - id: linux-x64
             name: Linux x64
             runner: ubuntu-24.04
@@ -181,7 +181,7 @@ jobs:
             :webview-compose:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-android:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-ios:publishKotlinMultiplatformPublicationToReleaseShardRepository \
-            :webview-js:publishKotlinMultiplatformPublicationToReleaseShardRepository \
+            :webview-web:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-linux:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-macos:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-windows:publishKotlinMultiplatformPublicationToReleaseShardRepository
@@ -221,10 +221,10 @@ jobs:
           set -euo pipefail
           root="release/merged/dev/brahmkshatriya/webview"
           modules=(
-            webview-core webview-compose webview-android webview-ios webview-js webview-linux webview-macos webview-windows
-            webview-core-android webview-core-js webview-core-linuxx64 webview-core-linuxarm64 webview-core-mingwx64 webview-core-macosx64 webview-core-macosarm64 webview-core-iosarm64 webview-core-iossimulatorarm64
-            webview-compose-android webview-compose-js webview-compose-linuxx64 webview-compose-linuxarm64 webview-compose-mingwx64 webview-compose-macosx64 webview-compose-macosarm64 webview-compose-iosarm64 webview-compose-iossimulatorarm64
-            webview-android-android webview-js-js webview-linux-linuxx64 webview-linux-linuxarm64 webview-windows-mingwx64 webview-macos-macosx64 webview-macos-macosarm64 webview-ios-iosarm64 webview-ios-iossimulatorarm64
+            webview-core webview-compose webview-android webview-ios webview-web webview-linux webview-macos webview-windows
+            webview-core-android webview-core-wasm-js webview-core-linuxx64 webview-core-linuxarm64 webview-core-mingwx64 webview-core-macosx64 webview-core-macosarm64 webview-core-iosarm64 webview-core-iossimulatorarm64
+            webview-compose-android webview-compose-wasm-js webview-compose-linuxx64 webview-compose-linuxarm64 webview-compose-mingwx64 webview-compose-macosx64 webview-compose-macosarm64 webview-compose-iosarm64 webview-compose-iossimulatorarm64
+            webview-android-android webview-web-wasm-js webview-linux-linuxx64 webview-linux-linuxarm64 webview-windows-mingwx64 webview-macos-macosx64 webview-macos-macosarm64 webview-ios-iosarm64 webview-ios-iossimulatorarm64
           )
           for module in "${modules[@]}"; do
             directory="$root/$module/$RELEASE_VERSION"

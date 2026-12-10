@@ -1,5 +1,5 @@
 @file:Suppress("OPT_IN_USAGE", "OPT_IN_USAGE_ERROR")
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.UnsafeNumber::class)
+@file:OptIn(ExperimentalForeignApi::class)
 
 package dev.brahmkshatriya.webview
 
@@ -7,10 +7,10 @@ import kotlinx.cinterop.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -37,7 +37,6 @@ import platform.posix.getenv
 import platform.posix.rand
 import platform.posix.recv
 import platform.posix.send
-import platform.posix.sockaddr
 import platform.posix.sockaddr_in
 import platform.posix.socket
 import platform.posix.socklen_tVar
@@ -52,8 +51,8 @@ internal data class BrowserPageSnapshot(
 )
 
 internal interface BrowserPageSession {
-    suspend fun initialize(url: String) {
-        if (snapshot().url != url) navigate(url)
+    suspend fun initialize(url: String, headers: Map<String, String> = emptyMap()) {
+        if (headers.isNotEmpty() || snapshot().url != url) navigate(url, headers)
     }
 
     suspend fun navigate(url: String, headers: Map<String, String> = emptyMap())
@@ -96,7 +95,7 @@ internal fun allocateLoopbackPort(): Int {
             check(
                 bind(
                     descriptor,
-                    address.ptr.reinterpret<sockaddr>(),
+                    address.ptr.reinterpret(),
                     sizeOf<sockaddr_in>().convert(),
                 ) == 0,
             ) { "Could not bind loopback socket" }
@@ -106,7 +105,7 @@ internal fun allocateLoopbackPort(): Int {
             check(
                 getsockname(
                     descriptor,
-                    address.ptr.reinterpret<sockaddr>(),
+                    address.ptr.reinterpret(),
                     length.ptr,
                 ) == 0,
             ) { "Could not read loopback socket address" }
@@ -146,7 +145,7 @@ internal suspend fun connectChromiumPageSession(
         } catch (failure: Throwable) {
             lastFailure = failure
         }
-        delay(50)
+        delay(50.milliseconds)
     }
     error("Chrome DevTools endpoint did not become ready: ${lastFailure?.message ?: "unknown error"}")
 }
@@ -193,7 +192,7 @@ internal suspend fun connectFirefoxPageSession(
         } catch (failure: Throwable) {
             lastFailure = failure
         }
-        delay(50)
+        delay(50.milliseconds)
     }
     error("Firefox WebDriver BiDi endpoint did not become ready: ${lastFailure?.message ?: "unknown error"}")
 }
@@ -207,7 +206,7 @@ private class ChromiumPageSession(
             return
         }
 
-        validateRequestHeaders(headers)
+        validateWebViewRequestHeaders(headers)
         rpc.call(
             "Fetch.enable",
             buildJsonObject {
@@ -233,8 +232,14 @@ private class ChromiumPageSession(
                 if (event["method"]?.jsonPrimitive?.contentOrNull != "Fetch.requestPaused") return@call
                 val params = event["params"]?.jsonObject ?: return@call
                 val request = params["request"]?.jsonObject ?: return@call
-                if (request["url"]?.jsonPrimitive?.contentOrNull != url) return@call
                 val requestId = params["requestId"]?.jsonPrimitive?.contentOrNull ?: return@call
+                if (request["url"]?.jsonPrimitive?.contentOrNull != url) {
+                    responder.send(
+                        "Fetch.continueRequest",
+                        buildJsonObject { put("requestId", requestId) },
+                    )
+                    return@call
+                }
                 val merged = mergeChromiumHeaders(request["headers"]?.jsonObject, headers)
                 responder.send(
                     "Fetch.continueRequest",
@@ -400,17 +405,10 @@ private class FirefoxPageSession(
     private var historyIndex: Int = 0
     private var maxHistoryIndex: Int = 0
 
-    override suspend fun initialize(url: String) {
+    override suspend fun initialize(url: String, headers: Map<String, String>) {
         val current = snapshot().url
-        if (current != url) {
-            rpc.call(
-                "browsingContext.navigate",
-                buildJsonObject {
-                    put("context", context)
-                    put("url", url)
-                    put("wait", "complete")
-                },
-            )
+        if (headers.isNotEmpty() || current != url) {
+            navigate(url, headers)
         }
         // Firefox's remote agent always exposes an internal about:blank entry before the
         // requested page. Keep that implementation detail outside the public WebView history.
@@ -429,7 +427,7 @@ private class FirefoxPageSession(
                 },
             )
         } else {
-            validateRequestHeaders(headers)
+            validateWebViewRequestHeaders(headers)
             val intercept =
                 rpc.call(
                     "network.addIntercept",
@@ -463,8 +461,14 @@ private class FirefoxPageSession(
                     val params = event["params"]?.jsonObject ?: return@call
                     if (params["isBlocked"]?.jsonPrimitive?.contentOrNull != "true") return@call
                     val request = params["request"]?.jsonObject ?: return@call
-                    if (request["url"]?.jsonPrimitive?.contentOrNull != url) return@call
                     val requestId = request["request"]?.jsonPrimitive?.contentOrNull ?: return@call
+                    if (request["url"]?.jsonPrimitive?.contentOrNull != url) {
+                        responder.send(
+                            "network.continueRequest",
+                            buildJsonObject { put("request", requestId) },
+                        )
+                        return@call
+                    }
                     val merged = mergeFirefoxHeaders(request["headers"]?.jsonArray, headers)
                     responder.send(
                         "network.continueRequest",
@@ -757,18 +761,6 @@ private fun chromiumExceptionMessage(details: JsonObject): String =
         ?: details["text"]?.jsonPrimitive?.contentOrNull
         ?: "JavaScript evaluation failed"
 
-private fun validateRequestHeaders(headers: Map<String, String>) {
-    headers.forEach { (name, value) ->
-        require(name.isNotBlank()) { "HTTP header name must not be blank" }
-        require(name.none { it == ':' || it == '\r' || it == '\n' || it.code < 0x20 || it.code == 0x7f }) {
-            "Invalid HTTP header name: $name"
-        }
-        require(value.none { it == '\r' || it == '\n' }) {
-            "HTTP header values must not contain CR or LF"
-        }
-    }
-}
-
 private fun mergeChromiumHeaders(
     existing: JsonObject?,
     additions: Map<String, String>,
@@ -841,7 +833,7 @@ private class WebSocketRpc private constructor(
         method: String,
         params: JsonObject = buildJsonObject {},
         onEvent: ((JsonObject, EventResponder) -> Unit)? = null,
-    ): JsonObject =
+    ): JsonObject {
         mutex.withLock {
             val id = nextId++
             send(id, method, params)
@@ -862,10 +854,10 @@ private class WebSocketRpc private constructor(
                     error(message)
                 }
                 response["error"]?.let { error(it.toString()) }
-                return@withLock response
+                return response
             }
-            error("unreachable")
         }
+    }
 
     private fun send(id: Int, method: String, params: JsonObject) {
         webSocket.sendText(
@@ -877,7 +869,7 @@ private class WebSocketRpc private constructor(
         )
     }
 
-    class EventResponder internal constructor(
+    class EventResponder(
         private val rpc: WebSocketRpc,
     ) {
         fun send(method: String, params: JsonObject = buildJsonObject {}) {

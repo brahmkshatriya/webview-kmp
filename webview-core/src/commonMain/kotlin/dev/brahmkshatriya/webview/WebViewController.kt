@@ -3,7 +3,7 @@ package dev.brahmkshatriya.webview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlin.coroutines.resume
@@ -107,15 +107,14 @@ public suspend fun WebViewController.awaitLoaded(): WebViewState {
 public suspend fun WebViewController.awaitUrl(predicate: (String) -> Boolean): String {
     state.url?.takeIf(predicate)?.let { return it }
     return states
-        .filter { current -> current.url?.let(predicate) == true }
-        .first()
+        .first { current -> current.url?.let(predicate) == true }
         .url
         ?: error("Matched WebView state did not contain a URL")
 }
 
 /** Waits for the next completed navigation event. */
 public suspend fun WebViewController.awaitNavigation(): WebViewEvent.NavigationFinished =
-    events.filter { it is WebViewEvent.NavigationFinished }.first() as WebViewEvent.NavigationFinished
+    events.filterIsInstance<WebViewEvent.NavigationFinished>().first()
 
 private fun stateEvents(states: StateFlow<WebViewState>): Flow<WebViewEvent> =
     flow {

@@ -38,12 +38,28 @@ public data class WebViewUserScript(
     }
 }
 
+public fun validateWebViewRequestHeaders(headers: Map<String, String>): Unit {
+    headers.forEach { (name, value) ->
+        require(name.isNotBlank()) { "Header name must not be blank" }
+        require(
+            name.none {
+                it == ':' || it == '\r' || it == '\n' || it == '\u0000' ||
+                    it.code <= 0x20 || it.code >= 0x7f
+            },
+        ) { "Invalid header name: $name" }
+        require(value.none { it == '\r' || it == '\n' || it == '\u0000' }) {
+            "Invalid header value for $name"
+        }
+    }
+}
+
 public data class WebViewNavigationRequest(
     public val url: String,
     public val method: String = "GET",
     public val isMainFrame: Boolean = true,
     public val isRedirect: Boolean = false,
     public val hasUserGesture: Boolean = false,
+    public val headers: Map<String, String> = emptyMap(),
 )
 
 public enum class WebViewNavigationDecision {
@@ -65,4 +81,9 @@ public data class WebViewConfig(
     public val profile: WebViewProfile = WebViewProfile.Default,
     public val navigationHandler: WebViewNavigationHandler? = null,
     public val userScripts: List<WebViewUserScript> = emptyList(),
-)
+    public val initialHeaders: Map<String, String> = emptyMap(),
+) {
+    init {
+        validateWebViewRequestHeaders(initialHeaders)
+    }
+}

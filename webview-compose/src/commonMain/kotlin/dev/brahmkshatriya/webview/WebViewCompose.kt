@@ -31,11 +31,12 @@ public fun WebView(
     config: WebViewConfig = WebViewConfig(),
     order: List<WebViewBackendId> = listOf(WebViewBackendId.System),
     requiredCapabilities: Set<WebViewCapability> = emptySet(),
+    headers: Map<String, String> = config.initialHeaders,
 ): Unit {
     val controller =
         rememberWebViewController(
             order = order,
-            config = config.copy(initialUrl = url),
+            config = config.copy(initialUrl = url, initialHeaders = headers),
             requiredCapabilities = requiredCapabilities,
         )
     WebView(controller = controller, modifier = modifier)

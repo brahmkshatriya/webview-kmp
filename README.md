@@ -162,7 +162,7 @@ val controller = rememberWebViewController(
 )
 ```
 
-Android may not expose all cookie metadata when reading cookies, so some fields can be `null`. The JavaScript iframe backend does not provide native cookie access.
+Android may not expose all cookie metadata when reading cookies, so some fields can be `null`. The Web (WasmJS) iframe backend does not provide native cookie access.
 
 ## Web messaging
 
@@ -255,14 +255,25 @@ WebViewConfig(
 )
 ```
 
-Custom navigation headers where supported:
+Custom navigation headers can be set on initial load (`WebViewConfig.initialHeaders` or `WebView(url = ..., headers = ...)`) and per navigation via `controller.loadUrl(...)`:
 
 ```kotlin
+val controller = rememberWebViewController(
+    config = WebViewConfig(
+        initialUrl = "https://example.com",
+        initialHeaders = mapOf("Authorization" to "Bearer <token>"),
+    ),
+)
+
 controller.loadUrl(
-    url = "https://example.com",
+    url = "https://example.com/account",
     headers = mapOf("X-App-Version" to "1"),
 )
 ```
+
+Header names and values are validated by `validateWebViewRequestHeaders` (no blank names, `:`, control characters, or `\r`/`\n`/`\u0000`). Setting non-empty `initialHeaders` automatically adds `WebViewCapability.CustomRequestHeaders` to `requiredCapabilities` during backend selection. Incoming request headers are also exposed on `WebViewNavigationRequest.headers` when provided by the backend.
+
+Custom request headers are supported on Android WebView, Apple WKWebView (iOS and macOS), Windows WebView2, and Linux (WPE WebKit, Chromium, and Firefox). The Web (WasmJS) iframe backend rejects custom request headers.
 
 When a feature is mandatory, list it in `requiredCapabilities`. The library will avoid selecting a backend that cannot provide it.
 
@@ -275,7 +286,7 @@ When a feature is mandatory, list it in `requiredCapabilities`. The library will
 | macOS | WKWebView |
 | Windows | Microsoft Edge WebView2 |
 | Linux | WPE WebKit by default; Chromium/Firefox are optional |
-| JavaScript | iframe |
+| Web (WasmJS) | iframe |
 
 ### Linux
 
@@ -319,9 +330,9 @@ When building this repository, this helper copies the loader and license into on
 
 iOS and macOS use the system WKWebView. Named persistent profiles require iOS 17+ or macOS 14+. Ephemeral profiles use WebKit's non-persistent data store.
 
-### JavaScript
+### Web (WasmJS)
 
-The JS target uses an iframe, so normal browser same-origin restrictions apply. Cross-origin page contents, native cookies, and arbitrary cross-origin script injection are not available.
+The Web (`wasmJs`) target uses an iframe (`webview-web`), so normal browser same-origin restrictions apply. Custom request headers, cross-origin page contents, native cookies, and arbitrary cross-origin script injection are not available. JS-only targets are not published; use `wasmJs`.
 
 ## Feature overview
 
@@ -358,7 +369,7 @@ If you are building your own UI integration, use `webview-core` plus the platfor
 webview-core
 webview-android
 webview-ios
-webview-js
+webview-web
 webview-linux
 webview-macos
 webview-windows
@@ -366,4 +377,4 @@ webview-windows
 
 ## Status
 
-Linux Chromium and Firefox have runtime integration tests. WPE WebKit is compile/link tested in this library. Android, JavaScript, Windows, iOS, and macOS compile successfully; broader real-device coverage is still ongoing on some platforms.
+Linux Chromium and Firefox have runtime integration tests. WPE WebKit is compile/link tested in this library. Android, Web (WasmJs), Windows, iOS, and macOS compile successfully; broader real-device coverage is still ongoing on some platforms.

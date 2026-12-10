@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.time.Duration.Companion.milliseconds
 import platform.posix.X_OK
 import platform.posix.access
 import platform.posix.fclose
@@ -194,6 +195,8 @@ internal class BrowserAppViewController(
         }
         configureProfile()
         val initialUrl = config.initialUrl ?: "about:blank"
+        val initialHeaders =
+            if (config.initialUrl != null) config.initialHeaders.toMap() else emptyMap()
         mutableStates.value = WebViewState(url = initialUrl, isLoading = true)
         if (!appView.launch(browserCommand("about:blank"))) {
             val failure = IllegalStateException(appView.error ?: "Failed to launch ${browser.executable}")
@@ -210,12 +213,12 @@ internal class BrowserAppViewController(
                                 connectFirefoxPageSession(remoteDebuggingPort, "about:blank")
                         }
                     session.installUserScripts(config.userScripts)
-                    session.initialize(initialUrl)
+                    session.initialize(initialUrl, initialHeaders)
                     pageSession = session
                     sessionReady.complete(session)
                     refreshFromSession(session)
                     while (isActive) {
-                        delay(100)
+                        delay(100.milliseconds)
                         runCatching { refreshFromSession(session) }
                     }
                 } catch (failure: Throwable) {
@@ -235,8 +238,10 @@ internal class BrowserAppViewController(
     override fun loadUrl(url: String, headers: Map<String, String>): Unit {
         checkOpen()
         require(url.isNotBlank()) { "URL must not be blank" }
+        validateWebViewRequestHeaders(headers)
+        val headerCopy = headers.toMap()
         mutableStates.value = mutableStates.value.copy(url = url, isLoading = true, progress = 0f, error = null)
-        submit { navigate(url, headers) }
+        submit { navigate(url, headerCopy) }
     }
 
     override fun loadHtml(html: String, baseUrl: String?): Unit {

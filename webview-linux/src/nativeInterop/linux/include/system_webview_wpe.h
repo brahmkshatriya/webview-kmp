@@ -26,7 +26,8 @@ typedef int (*KtnWpeNavigationCallback)(
     const char *method,
     int is_main_frame,
     int is_redirect,
-    int has_user_gesture
+    int has_user_gesture,
+    const char *headers_json
 );
 
 KtnWpeWebView *ktn_wpe_webview_create(

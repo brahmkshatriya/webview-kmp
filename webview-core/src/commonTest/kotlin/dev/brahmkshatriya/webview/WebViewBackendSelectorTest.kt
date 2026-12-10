@@ -79,6 +79,52 @@ public class WebViewBackendSelectorTest {
 
         assertEquals(WebViewBackendId("second"), controller.backendId)
     }
+
+    @Test
+    public fun requiresCustomRequestHeadersWhenInitialHeadersAreConfigured(): Unit {
+        val withoutHeaders = FakeProvider("no-headers", available = true)
+        val withHeaders =
+            FakeProvider(
+                "with-headers",
+                available = true,
+                capabilities = WebViewCapabilities.of(WebViewCapability.CustomRequestHeaders),
+            )
+
+        val controller =
+            WebViewBackendSelector(listOf(withoutHeaders, withHeaders)).create(
+                config = WebViewConfig(
+                    initialUrl = "https://example.com",
+                    initialHeaders = mapOf("Authorization" to "Bearer token"),
+                ),
+            )
+
+        assertEquals(WebViewBackendId("with-headers"), controller.backendId)
+    }
+
+    @Test
+    public fun validatesRequestHeaderNamesAndValues(): Unit {
+        validateWebViewRequestHeaders(
+            mapOf(
+                "Authorization" to "Bearer secret",
+                "X-Custom-Header" to "value 123",
+            ),
+        )
+        WebViewConfig(initialHeaders = mapOf("Accept" to "text/html"))
+
+        for (badName in listOf("", "   ", "Bad:Header", "Bad Header", "Bad\rHeader", "Bad\nHeader", "Bad\u0000Header")) {
+            assertFailsWith<IllegalArgumentException> {
+                validateWebViewRequestHeaders(mapOf(badName to "value"))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                WebViewConfig(initialHeaders = mapOf(badName to "value"))
+            }
+        }
+        for (badValue in listOf("val\r", "val\n", "val\u0000")) {
+            assertFailsWith<IllegalArgumentException> {
+                validateWebViewRequestHeaders(mapOf("X-Test" to badValue))
+            }
+        }
+    }
 }
 
 private class FakeProvider(

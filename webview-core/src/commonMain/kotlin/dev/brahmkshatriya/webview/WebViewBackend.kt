@@ -64,6 +64,12 @@ public class WebViewBackendSelector(
         config: WebViewConfig = WebViewConfig(),
         requiredCapabilities: Set<WebViewCapability> = emptySet(),
     ): WebViewController {
+        val effectiveRequired =
+            if (config.initialHeaders.isEmpty()) {
+                requiredCapabilities
+            } else {
+                requiredCapabilities + WebViewCapability.CustomRequestHeaders
+            }
         val attempts = mutableListOf<WebViewBackendAttempt>()
         for (id in order.distinct()) {
             val provider = providersById[id]
@@ -74,7 +80,7 @@ public class WebViewBackendSelector(
             when (val availability = provider.availability()) {
                 WebViewBackendAvailability.Available -> {
                     val missing =
-                        requiredCapabilities.filterNot { capability ->
+                        effectiveRequired.filterNot { capability ->
                             capability in provider.capabilities
                         }
                     if (missing.isNotEmpty()) {

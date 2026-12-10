@@ -1,3 +1,5 @@
+@file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
+
 plugins {
     kotlin("multiplatform")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -5,14 +7,16 @@ plugins {
 }
 
 val composeUiVersion = providers.gradleProperty("composeUiVersion").get()
+val kotlinxBrowserVersion = providers.gradleProperty("kotlinxBrowserVersion").get()
 
 kotlin {
     explicitApi()
-    js { browser() }
+    wasmJs { browser() }
     sourceSets {
-        jsMain.dependencies {
+        wasmJsMain.dependencies {
             api(project(":webview-core"))
             api("org.jetbrains.compose.ui:ui:$composeUiVersion")
+            implementation("org.jetbrains.kotlinx:kotlinx-browser:$kotlinxBrowserVersion")
         }
     }
 }

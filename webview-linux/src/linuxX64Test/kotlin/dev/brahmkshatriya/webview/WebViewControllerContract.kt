@@ -6,6 +6,7 @@ import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * Platform-neutral behavioral contract for a controllable page.
@@ -48,12 +49,12 @@ internal class PublicWebViewControllerTestHarness(
     override suspend fun evaluateJavaScript(script: String): JavaScriptResult {
         val result = CompletableDeferred<JavaScriptResult>()
         controller.evaluateJavaScript(script) { value -> result.complete(value) }
-        return withTimeout(timeoutMillis) { result.await() }
+        return withTimeout(timeoutMillis.milliseconds) { result.await() }
     }
 
     override suspend fun awaitState(predicate: (WebViewState) -> Boolean): WebViewState {
         controller.state.takeIf(predicate)?.let { return it }
-        return withTimeout(timeoutMillis) { controller.states.first(predicate) }
+        return withTimeout(timeoutMillis.milliseconds) { controller.states.first(predicate) }
     }
 }
 

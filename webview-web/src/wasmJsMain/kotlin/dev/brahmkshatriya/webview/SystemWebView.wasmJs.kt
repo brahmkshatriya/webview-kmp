@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalWasmJsInterop::class)
+
 package dev.brahmkshatriya.webview
 
 import androidx.compose.runtime.Composable
@@ -7,6 +9,7 @@ import kotlinx.browser.document
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.w3c.dom.HTMLIFrameElement
+import org.w3c.dom.events.Event
 
 /** Browser iframe backend. The current browser itself is the system web runtime. */
 public object SystemWebViewBackend : WebViewBackendProvider {
@@ -33,13 +36,16 @@ public object SystemWebViewBackend : WebViewBackendProvider {
         require(config.userScripts.isEmpty()) {
             "Browser iframes cannot inject scripts into arbitrary cross-origin pages"
         }
+        require(config.initialHeaders.isEmpty()) {
+            "Custom request headers are not supported by browser iframes"
+        }
         return SystemWebViewController(config)
     }
 }
 
 public fun platformBackendProviders(): List<WebViewBackendProvider> = listOf(SystemWebViewBackend)
 
-/** JavaScript browser controller backed by an HTML iframe. */
+/** Web browser controller backed by an HTML iframe. */
 public class SystemWebViewController public constructor(
     private val config: WebViewConfig = WebViewConfig(),
 ) : WebViewController {
@@ -47,6 +53,9 @@ public class SystemWebViewController public constructor(
     private val pendingCommands = mutableListOf<(HTMLIFrameElement) -> Unit>()
     private var iframe: HTMLIFrameElement? = null
     private var closed: Boolean = false
+    private val loadListener: (Event) -> Unit = {
+        iframe?.let(::refreshState)
+    }
 
     override val backendId: WebViewBackendId = WebViewBackendId.System
     override val capabilities: WebViewCapabilities = SystemWebViewBackend.capabilities
@@ -55,6 +64,9 @@ public class SystemWebViewController public constructor(
         get() = mutableStates.value
 
     init {
+        require(config.initialHeaders.isEmpty()) {
+            "Custom request headers are not supported by browser iframes"
+        }
         config.initialUrl?.takeIf(String::isNotBlank)?.let { url ->
             pendingCommands += { it.src = url }
         }
@@ -78,31 +90,25 @@ public class SystemWebViewController public constructor(
         }
     }
 
-    override fun reload(): Unit = withFrame { it.contentWindow?.location?.reload() }
+    override fun reload(): Unit = withFrame { reloadFrameJs(it) }
 
-    override fun stopLoading(): Unit = withFrame { it.contentWindow?.stop() }
+    override fun stopLoading(): Unit = withFrame { stopFrameJs(it) }
 
-    override fun goBack(): Unit = withFrame { it.contentWindow?.history?.back() }
+    override fun goBack(): Unit = withFrame { goBackFrameJs(it) }
 
-    override fun goForward(): Unit = withFrame { it.contentWindow?.history?.forward() }
+    override fun goForward(): Unit = withFrame { goForwardFrameJs(it) }
 
     override fun evaluateJavaScript(
         script: String,
         callback: (JavaScriptResult) -> Unit,
     ): Unit {
         withFrame { frame ->
-            try {
-                val result = frame.contentWindow?.asDynamic()?.eval(script)
-                val json = kotlin.js.JSON.stringify(result)
-                callback(JavaScriptResult.Value(json))
-            } catch (failure: Throwable) {
-                callback(
-                    JavaScriptResult.Error(
-                        failure.message
-                            ?: "JavaScript evaluation failed; cross-origin frames cannot be scripted",
-                    ),
-                )
-            }
+            evalFrameScriptJs(
+                frame = frame,
+                script = script,
+                onValue = { json -> callback(JavaScriptResult.Value(json)) },
+                onError = { message -> callback(JavaScriptResult.Error(message)) },
+            )
         }
     }
 
@@ -110,7 +116,7 @@ public class SystemWebViewController public constructor(
         if (closed) return
         closed = true
         pendingCommands.clear()
-        iframe?.onload = null
+        iframe?.removeEventListener("load", loadListener)
         iframe = null
     }
 
@@ -125,10 +131,7 @@ public class SystemWebViewController public constructor(
         if (config.javaScript == JavaScriptMode.Disabled) {
             frame.setAttribute("sandbox", "allow-forms allow-popups allow-same-origin")
         }
-        frame.onload = {
-            refreshState(frame)
-            null
-        }
+        frame.addEventListener("load", loadListener)
         val commands = pendingCommands.toList()
         pendingCommands.clear()
         commands.forEach { it(frame) }
@@ -137,7 +140,7 @@ public class SystemWebViewController public constructor(
 
     internal fun detach(frame: HTMLIFrameElement): Unit {
         if (iframe !== frame) return
-        frame.onload = null
+        frame.removeEventListener("load", loadListener)
         iframe = null
     }
 
@@ -148,18 +151,8 @@ public class SystemWebViewController public constructor(
     }
 
     private fun refreshState(frame: HTMLIFrameElement): Unit {
-        val url =
-            try {
-                frame.contentWindow?.location?.href ?: frame.src
-            } catch (_: Throwable) {
-                frame.src
-            }
-        val title =
-            try {
-                frame.contentDocument?.title
-            } catch (_: Throwable) {
-                null
-            }
+        val url = readFrameHrefJs(frame).ifBlank { frame.src }
+        val title = readFrameTitleJs(frame)
         mutableStates.value =
             WebViewState(
                 url = url,
@@ -172,6 +165,79 @@ public class SystemWebViewController public constructor(
             )
     }
 }
+
+private fun reloadFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
+    try {
+        if (frame.contentWindow && frame.contentWindow.location) {
+            frame.contentWindow.location.reload();
+        }
+    } catch (_) {
+    }
+})()""")
+
+private fun stopFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
+    try {
+        if (frame.contentWindow) {
+            frame.contentWindow.stop();
+        }
+    } catch (_) {
+    }
+})()""")
+
+private fun goBackFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
+    try {
+        if (frame.contentWindow && frame.contentWindow.history) {
+            frame.contentWindow.history.back();
+        }
+    } catch (_) {
+    }
+})()""")
+
+private fun goForwardFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
+    try {
+        if (frame.contentWindow && frame.contentWindow.history) {
+            frame.contentWindow.history.forward();
+        }
+    } catch (_) {
+    }
+})()""")
+
+private fun readFrameHrefJs(frame: HTMLIFrameElement): String = js("""(() => {
+    try {
+        return (frame.contentWindow && frame.contentWindow.location && frame.contentWindow.location.href) || frame.src || "";
+    } catch (_) {
+        return frame.src || "";
+    }
+})()""")
+
+private fun readFrameTitleJs(frame: HTMLIFrameElement): String? = js("""(() => {
+    try {
+        const t = frame.contentDocument && frame.contentDocument.title;
+        return t ? String(t) : null;
+    } catch (_) {
+        return null;
+    }
+})()""")
+
+private fun evalFrameScriptJs(
+    frame: HTMLIFrameElement,
+    script: String,
+    onValue: (String) -> Unit,
+    onError: (String) -> Unit,
+): Unit = js("""(() => {
+    try {
+        const win = frame.contentWindow;
+        if (!win) {
+            onError("Iframe contentWindow is unavailable");
+            return;
+        }
+        const result = win.eval(script);
+        const json = JSON.stringify(result);
+        onValue(json === undefined ? "null" : String(json));
+    } catch (err) {
+        onError(String((err && err.message) || err || "JavaScript evaluation failed; cross-origin frames cannot be scripted"));
+    }
+})()""")
 
 private fun escapeAttribute(value: String): String =
     value.replace("&", "&amp;").replace("\"", "&quot;")
