@@ -50,9 +50,14 @@ public class SystemWebViewController public constructor(
     private val config: WebViewConfig = WebViewConfig(),
 ) : WebViewController {
     private val mutableStates = MutableStateFlow(WebViewState())
-    private val pendingCommands = mutableListOf<(HTMLIFrameElement) -> Unit>()
+    private val pendingCommands = mutableListOf<PendingCommand>()
     private var iframe: HTMLIFrameElement? = null
     private var closed: Boolean = false
+
+    private class PendingCommand(
+        val execute: (HTMLIFrameElement) -> Unit,
+        val abort: () -> Unit = {},
+    )
     private val loadListener: (Event) -> Unit = {
         iframe?.let(::refreshState)
     }
@@ -68,11 +73,11 @@ public class SystemWebViewController public constructor(
             "Custom request headers are not supported by browser iframes"
         }
         config.initialUrl?.takeIf(String::isNotBlank)?.let { url ->
-            pendingCommands += { it.src = url }
+            pendingCommands += PendingCommand(execute = { it.src = url })
         }
     }
 
-    override fun loadUrl(url: String, headers: Map<String, String>): Unit {
+    override fun loadUrl(url: String, headers: Map<String, String>) {
         require(url.isNotBlank()) { "URL must not be blank" }
         require(headers.isEmpty()) { "Custom request headers are not supported by browser iframes" }
         withFrame {
@@ -81,7 +86,7 @@ public class SystemWebViewController public constructor(
         }
     }
 
-    override fun loadHtml(html: String, baseUrl: String?): Unit {
+    override fun loadHtml(html: String, baseUrl: String?) {
         withFrame { frame ->
             mutableStates.value = state.copy(isLoading = true, progress = 0f, error = null)
             frame.srcdoc =
@@ -101,8 +106,14 @@ public class SystemWebViewController public constructor(
     override fun evaluateJavaScript(
         script: String,
         callback: (JavaScriptResult) -> Unit,
-    ): Unit {
-        withFrame { frame ->
+    ) {
+        withFrame(
+            onAbort = { callback(JavaScriptResult.Error("WebViewController is closed")) },
+        ) { frame ->
+            if (closed) {
+                callback(JavaScriptResult.Error("WebViewController is closed"))
+                return@withFrame
+            }
             evalFrameScriptJs(
                 frame = frame,
                 script = script,
@@ -112,10 +123,12 @@ public class SystemWebViewController public constructor(
         }
     }
 
-    override fun close(): Unit {
+    override fun close() {
         if (closed) return
         closed = true
+        val pending = pendingCommands.toList()
         pendingCommands.clear()
+        pending.forEach { it.abort() }
         iframe?.removeEventListener("load", loadListener)
         iframe = null
     }
@@ -134,23 +147,26 @@ public class SystemWebViewController public constructor(
         frame.addEventListener("load", loadListener)
         val commands = pendingCommands.toList()
         pendingCommands.clear()
-        commands.forEach { it(frame) }
+        commands.forEach { it.execute(frame) }
         return frame
     }
 
-    internal fun detach(frame: HTMLIFrameElement): Unit {
+    internal fun detach(frame: HTMLIFrameElement) {
         if (iframe !== frame) return
         frame.removeEventListener("load", loadListener)
         iframe = null
     }
 
-    private fun withFrame(command: (HTMLIFrameElement) -> Unit): Unit {
+    private fun withFrame(
+        onAbort: () -> Unit = {},
+        command: (HTMLIFrameElement) -> Unit,
+    ) {
         check(!closed) { "WebViewController is closed" }
         val frame = iframe
-        if (frame == null) pendingCommands += command else command(frame)
+        if (frame == null) pendingCommands += PendingCommand(command, onAbort) else command(frame)
     }
 
-    private fun refreshState(frame: HTMLIFrameElement): Unit {
+    private fun refreshState(frame: HTMLIFrameElement) {
         val url = readFrameHrefJs(frame).ifBlank { frame.src }
         val title = readFrameTitleJs(frame)
         mutableStates.value =
@@ -166,6 +182,8 @@ public class SystemWebViewController public constructor(
     }
 }
 
+// Parameters in the functions below are bound directly inside Kotlin/Wasm js(...) bodies.
+@Suppress("UNUSED_PARAMETER")
 private fun reloadFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
     try {
         if (frame.contentWindow && frame.contentWindow.location) {
@@ -175,6 +193,7 @@ private fun reloadFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
     }
 })()""")
 
+@Suppress("UNUSED_PARAMETER")
 private fun stopFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
     try {
         if (frame.contentWindow) {
@@ -184,6 +203,7 @@ private fun stopFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
     }
 })()""")
 
+@Suppress("UNUSED_PARAMETER")
 private fun goBackFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
     try {
         if (frame.contentWindow && frame.contentWindow.history) {
@@ -193,6 +213,7 @@ private fun goBackFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
     }
 })()""")
 
+@Suppress("UNUSED_PARAMETER")
 private fun goForwardFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
     try {
         if (frame.contentWindow && frame.contentWindow.history) {
@@ -202,6 +223,7 @@ private fun goForwardFrameJs(frame: HTMLIFrameElement): Unit = js("""(() => {
     }
 })()""")
 
+@Suppress("UNUSED_PARAMETER")
 private fun readFrameHrefJs(frame: HTMLIFrameElement): String = js("""(() => {
     try {
         return (frame.contentWindow && frame.contentWindow.location && frame.contentWindow.location.href) || frame.src || "";
@@ -210,6 +232,7 @@ private fun readFrameHrefJs(frame: HTMLIFrameElement): String = js("""(() => {
     }
 })()""")
 
+@Suppress("UNUSED_PARAMETER")
 private fun readFrameTitleJs(frame: HTMLIFrameElement): String? = js("""(() => {
     try {
         const t = frame.contentDocument && frame.contentDocument.title;
@@ -219,6 +242,7 @@ private fun readFrameTitleJs(frame: HTMLIFrameElement): String? = js("""(() => {
     }
 })()""")
 
+@Suppress("UNUSED_PARAMETER")
 private fun evalFrameScriptJs(
     frame: HTMLIFrameElement,
     script: String,
@@ -246,7 +270,7 @@ private fun escapeAttribute(value: String): String =
 public fun PlatformWebView(
     controller: WebViewController,
     modifier: Modifier,
-): Unit {
+) {
     val systemController =
         controller as? SystemWebViewController
             ?: error("The selected backend cannot be rendered as an iframe")

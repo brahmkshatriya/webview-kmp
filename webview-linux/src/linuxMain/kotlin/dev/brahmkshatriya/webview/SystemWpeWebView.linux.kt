@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 
 package dev.brahmkshatriya.webview
 
@@ -45,6 +45,7 @@ import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.CPointerVar
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.StableRef
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.asStableRef
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -68,6 +70,12 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import platform.posix.getenv
@@ -97,6 +105,12 @@ public object SystemWebViewBackend : WebViewBackendProvider {
     override fun availability(): WebViewBackendAvailability = WebViewBackendAvailability.Available
 
     override fun create(config: WebViewConfig): WebViewController = SystemWebViewController(config)
+
+    override suspend fun deleteProfile(profile: WebViewProfile) {
+        if (profile !is WebViewProfile.Persistent) return
+        val (dataDir, cacheDir) = wpePersistentProfilePaths(profile)
+        system("rm -rf -- '${dataDir.replace("'", "'\\''")}' '${cacheDir.replace("'", "'\\''")}'")
+    }
 }
 
 public fun platformBackendProviders(): List<WebViewBackendProvider> =
@@ -108,11 +122,20 @@ public class SystemWebViewController public constructor(
 ) : WebViewController {
     private val mutableStates = MutableStateFlow(WebViewState())
     private val mutableMessages = MutableSharedFlow<WebViewMessage>(extraBufferCapacity = 64)
-    private val pendingCommands = mutableListOf<(CPointer<KtnWpeWebView>) -> Unit>()
+    private val pendingCommands = AtomicReference<List<PendingCommand>>(emptyList())
+    private val pendingAborts = AtomicReference<Map<Long, () -> Unit>>(emptyMap())
+    private val requestSeq = AtomicLong(0L)
+    @Volatile
     private var nativeHandle: CPointer<KtnWpeWebView>? = null
     private var navigationCallbackRef: StableRef<NavigationCallback>? = null
     private var messageCallbackRef: StableRef<SystemWebViewController>? = null
-    private var closed: Boolean = false
+    private val closed = AtomicBoolean(false)
+    private val initFailed = AtomicBoolean(false)
+
+    private class PendingCommand(
+        val execute: (CPointer<KtnWpeWebView>) -> Unit,
+        val abort: () -> Unit = {},
+    )
 
     internal val interopView: NativeInteropView =
         NativeInteropView.openGl(
@@ -137,11 +160,11 @@ public class SystemWebViewController public constructor(
         config.initialUrl?.takeIf(String::isNotBlank)?.let { url ->
             val initialHeaders = config.initialHeaders.toMap()
             mutableStates.value = WebViewState(url = url, isLoading = true)
-            pendingCommands += { view -> loadUrlNative(view, url, initialHeaders) }
+            enqueuePendingCommand(PendingCommand({ view -> loadUrlNative(view, url, initialHeaders) }))
         }
     }
 
-    override fun loadUrl(url: String, headers: Map<String, String>): Unit {
+    override fun loadUrl(url: String, headers: Map<String, String>) {
         checkOpen()
         require(url.isNotBlank()) { "URL must not be blank" }
         validateWebViewRequestHeaders(headers)
@@ -150,40 +173,58 @@ public class SystemWebViewController public constructor(
         submit { view -> loadUrlNative(view, url, headerCopy) }
     }
 
-    override fun loadHtml(html: String, baseUrl: String?): Unit {
+    override fun loadHtml(html: String, baseUrl: String?) {
         checkOpen()
         mutableStates.value = state.copy(url = baseUrl, isLoading = true, progress = 0f, error = null)
         submit { view -> ktn_wpe_webview_load_html(view, html, baseUrl) }
     }
 
-    override fun reload(): Unit {
+    override fun reload() {
         checkOpen()
         mutableStates.value = state.copy(isLoading = true, progress = 0f, error = null)
-        submit(::ktn_wpe_webview_reload)
+        submit { view -> ktn_wpe_webview_reload(view) }
     }
 
-    override fun stopLoading(): Unit {
+    override fun stopLoading() {
         checkOpen()
-        submit(::ktn_wpe_webview_stop)
+        submit { view -> ktn_wpe_webview_stop(view) }
     }
 
-    override fun goBack(): Unit {
+    override fun goBack() {
         checkOpen()
-        submit(::ktn_wpe_webview_go_back)
+        submit { view -> ktn_wpe_webview_go_back(view) }
     }
 
-    override fun goForward(): Unit {
+    override fun goForward() {
         checkOpen()
-        submit(::ktn_wpe_webview_go_forward)
+        submit { view -> ktn_wpe_webview_go_forward(view) }
     }
 
     override fun evaluateJavaScript(
         script: String,
         callback: (JavaScriptResult) -> Unit,
-    ): Unit {
+    ) {
         checkOpen()
-        submit { view ->
-            val callbackRef = StableRef.create(JavaScriptCallback(callback))
+        if (initFailed.load()) {
+            callback(JavaScriptResult.Error("WebViewController is closed"))
+            return
+        }
+        val id = requestSeq.incrementAndFetch()
+        val request = JavaScriptCallback { result ->
+            unregisterPendingAbort(id)
+            callback(result)
+        }
+        registerPendingAbort(id) {
+            request.complete(JavaScriptResult.Error("WebViewController is closed"))
+        }
+        if (closed.load() || initFailed.load()) {
+            unregisterPendingAbort(id)?.invoke()
+            return
+        }
+        submit(
+            onAbort = { unregisterPendingAbort(id)?.invoke() },
+        ) { view ->
+            val callbackRef = StableRef.create(request)
             ktn_wpe_webview_evaluate_javascript(
                 view,
                 script,
@@ -193,7 +234,7 @@ public class SystemWebViewController public constructor(
         }
     }
 
-    override fun postMessage(data: String): Unit {
+    override fun postMessage(data: String) {
         val quoted = JsonPrimitive(data).toString()
         evaluateJavaScript(
             """
@@ -218,27 +259,7 @@ public class SystemWebViewController public constructor(
                     userData,
                 )
             } ?: return emptyList()
-            return Json.parseToJsonElement(text).jsonArray.mapNotNull { element ->
-                runCatching {
-                    val item = element.jsonObject
-                    val expires = item["expiresAtMillis"]?.jsonPrimitive?.longOrNull
-                    WebViewCookie(
-                        name = item.getValue("name").jsonPrimitive.contentOrNull.orEmpty(),
-                        value = item.getValue("value").jsonPrimitive.contentOrNull.orEmpty(),
-                        domain = item["domain"]?.jsonPrimitive?.contentOrNull,
-                        path = item["path"]?.jsonPrimitive?.contentOrNull,
-                        expiresAtMillis = expires?.takeIf { it >= 0 },
-                        secure = item["secure"]?.jsonPrimitive?.booleanOrNull,
-                        httpOnly = item["httpOnly"]?.jsonPrimitive?.booleanOrNull,
-                        sameSite = when (item["sameSite"]?.jsonPrimitive?.intOrNull) {
-                            0 -> WebViewCookieSameSite.None
-                            1 -> WebViewCookieSameSite.Lax
-                            2 -> WebViewCookieSameSite.Strict
-                            else -> null
-                        },
-                    )
-                }.getOrNull()
-            }
+            return Json.parseToJsonElement(text).jsonArray.mapNotNull(::parseWpeCookie)
         }
 
         override suspend fun set(url: String, cookie: WebViewCookie) {
@@ -293,22 +314,42 @@ public class SystemWebViewController public constructor(
             call: (CPointer<KtnWpeWebView>, COpaquePointer?) -> Unit,
         ): String? = suspendCancellableCoroutine { continuation ->
             checkOpen()
-            submit { view ->
-                val ref = StableRef.create(CookieContinuation(continuation))
+            if (initFailed.load()) {
+                if (continuation.isActive) {
+                    continuation.resumeWithException(IllegalStateException("WebViewController is closed"))
+                }
+                return@suspendCancellableCoroutine
+            }
+            val id = requestSeq.incrementAndFetch()
+            val request = CookieContinuation(continuation) { unregisterPendingAbort(id) }
+            registerPendingAbort(id) {
+                request.resumeError(IllegalStateException("WebViewController is closed"))
+            }
+            continuation.invokeOnCancellation {
+                unregisterPendingAbort(id)
+            }
+            if (closed.load() || initFailed.load()) {
+                unregisterPendingAbort(id)?.invoke()
+                return@suspendCancellableCoroutine
+            }
+            submit(
+                onAbort = { unregisterPendingAbort(id)?.invoke() },
+            ) { view ->
+                val ref = StableRef.create(request)
                 call(view, ref.asCPointer())
             }
         }
     }
 
-    override fun close(): Unit {
-        if (closed) return
-        closed = true
-        pendingCommands.clear()
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        drainPendingCommands()
+        failAllPending()
         destroyNative()
     }
 
     private fun render(target: OpenGlInteropRenderTarget): Boolean {
-        if (closed) return false
+        if (closed.load() || initFailed.load()) return false
         val view = ensureHandle()
         val rendered =
             ktn_wpe_webview_render(
@@ -324,6 +365,8 @@ public class SystemWebViewController public constructor(
     }
 
     private fun ensureHandle(): CPointer<KtnWpeWebView> {
+        checkOpen()
+        check(!initFailed.load()) { "WebViewController is closed" }
         nativeHandle?.let { return it }
         val persistentDirectories = wpePersistentProfileDirectories(config.profile)
         val created =
@@ -345,7 +388,13 @@ public class SystemWebViewController public constructor(
                     dataDirectory,
                     cacheDirectory,
                 )
-            } ?: error("Could not create WPE WebKit")
+            }
+        if (created == null) {
+            initFailed.store(true)
+            drainPendingCommands()
+            failAllPending()
+            error("Could not create WPE WebKit")
+        }
         nativeHandle = created
         config.navigationHandler?.let { handler ->
             val ref = StableRef.create(NavigationCallback(handler))
@@ -386,7 +435,7 @@ public class SystemWebViewController public constructor(
         view: CPointer<KtnWpeWebView>,
         url: String,
         headers: Map<String, String>,
-    ): Unit {
+    ) {
         if (headers.isEmpty()) {
             ktn_wpe_webview_load_uri(view, url)
             return
@@ -394,29 +443,67 @@ public class SystemWebViewController public constructor(
         memScoped {
             val names = allocArray<CPointerVar<ByteVar>>(headers.size)
             val values = allocArray<CPointerVar<ByteVar>>(headers.size)
-            headers.entries.forEachIndexed { index, (name, value) ->
-                names[index] = name.cstr.getPointer(this)
+            headers.entries.forEachIndexed { index, (key, value) ->
+                names[index] = key.cstr.getPointer(this)
                 values[index] = value.cstr.getPointer(this)
             }
             ktn_wpe_webview_load_uri_with_headers(view, url, names, values, headers.size)
         }
     }
 
-    private fun submit(command: (CPointer<KtnWpeWebView>) -> Unit): Unit {
+    private fun submit(onAbort: () -> Unit = {}, command: (CPointer<KtnWpeWebView>) -> Unit) {
+        if (closed.load() || initFailed.load()) {
+            onAbort()
+            return
+        }
         val view = nativeHandle
         if (view == null) {
-            pendingCommands += command
+            enqueuePendingCommand(PendingCommand(command, onAbort))
+            if (closed.load() || initFailed.load()) {
+                drainPendingCommands()
+            }
         } else {
             command(view)
             interopView.requestRender()
         }
     }
 
-    private fun flushPending(view: CPointer<KtnWpeWebView>): Unit {
-        if (pendingCommands.isEmpty()) return
-        val commands = pendingCommands.toList()
-        pendingCommands.clear()
-        commands.forEach { command -> command(view) }
+    private fun flushPending(view: CPointer<KtnWpeWebView>) {
+        val commands = pendingCommands.exchange(emptyList())
+        if (commands.isEmpty()) return
+        commands.forEach { command -> command.execute(view) }
+    }
+
+    private fun enqueuePendingCommand(command: PendingCommand) {
+        while (true) {
+            val current = pendingCommands.load()
+            if (pendingCommands.compareAndSet(current, current + command)) return
+        }
+    }
+
+    private fun drainPendingCommands() {
+        val drained = pendingCommands.exchange(emptyList())
+        drained.forEach { it.abort() }
+    }
+
+    private fun registerPendingAbort(id: Long, abort: () -> Unit) {
+        while (true) {
+            val current = pendingAborts.load()
+            if (pendingAborts.compareAndSet(current, current + (id to abort))) return
+        }
+    }
+
+    private fun unregisterPendingAbort(id: Long): (() -> Unit)? {
+        while (true) {
+            val current = pendingAborts.load()
+            val existing = current[id] ?: return null
+            if (pendingAborts.compareAndSet(current, current - id)) return existing
+        }
+    }
+
+    private fun failAllPending() {
+        val drained = pendingAborts.exchange(emptyMap())
+        drained.values.forEach { it.invoke() }
     }
 
     private fun pointer(event: InteropPointerEvent): Boolean {
@@ -468,11 +555,11 @@ public class SystemWebViewController public constructor(
         return true
     }
 
-    private fun focus(focused: Boolean): Unit {
+    private fun focus(focused: Boolean) {
         nativeHandle?.let { view -> ktn_wpe_webview_set_focused(view, if (focused) 1 else 0) }
     }
 
-    private fun refreshState(view: CPointer<KtnWpeWebView>): Unit {
+    private fun refreshState(view: CPointer<KtnWpeWebView>) {
         val previous = mutableStates.value
         mutableStates.value =
             previous.copy(
@@ -486,7 +573,9 @@ public class SystemWebViewController public constructor(
             )
     }
 
-    private fun destroyNative(): Unit {
+    private fun destroyNative() {
+        drainPendingCommands()
+        failAllPending()
         val view = nativeHandle ?: return
         nativeHandle = null
         ktn_wpe_webview_set_navigation_callback(view, null, null)
@@ -498,24 +587,49 @@ public class SystemWebViewController public constructor(
         messageCallbackRef = null
     }
 
-    internal fun receiveMessage(data: String): Unit {
+    internal fun receiveMessage(data: String) {
         mutableMessages.tryEmit(WebViewMessage(data = data, url = state.url))
     }
 
-    private fun checkOpen(): Unit = check(!closed) { "WebViewController is closed" }
+    private fun checkOpen(): Unit = check(!closed.load()) { "WebViewController is closed" }
 }
 
 private class JavaScriptCallback(
-    val callback: (JavaScriptResult) -> Unit,
-)
+    private val callback: (JavaScriptResult) -> Unit,
+) {
+    private val completed = AtomicBoolean(false)
+
+    fun complete(result: JavaScriptResult) {
+        if (completed.compareAndSet(false, true)) {
+            callback(result)
+        }
+    }
+}
 
 private class NavigationCallback(
     val handler: WebViewNavigationHandler,
 )
 
 private class CookieContinuation(
-    val continuation: CancellableContinuation<String?>,
-)
+    private val continuation: CancellableContinuation<String?>,
+    private val onFinish: () -> Unit,
+) {
+    private val completed = AtomicBoolean(false)
+
+    fun resumeSuccess(value: String?) {
+        if (completed.compareAndSet(false, true)) {
+            onFinish()
+            if (continuation.isActive) continuation.resume(value)
+        }
+    }
+
+    fun resumeError(error: Throwable) {
+        if (completed.compareAndSet(false, true)) {
+            onFinish()
+            if (continuation.isActive) continuation.resumeWithException(error)
+        }
+    }
+}
 
 private fun onNavigationDecision(
     userData: COpaquePointer?,
@@ -560,7 +674,7 @@ private fun parseNavigationHeadersJson(raw: String?): Map<String, String> {
 private fun onWebMessage(
     userData: COpaquePointer?,
     data: CPointer<ByteVar>?,
-): Unit {
+) {
     val controller = userData?.asStableRef<SystemWebViewController>()?.get() ?: return
     controller.receiveMessage(data?.toKString().orEmpty())
 }
@@ -569,15 +683,15 @@ private fun onJavaScriptResult(
     userData: COpaquePointer?,
     success: Int,
     value: CPointer<ByteVar>?,
-): Unit {
+) {
     val stableRef = userData?.asStableRef<JavaScriptCallback>() ?: return
-    val callback = stableRef.get().callback
+    val callback = stableRef.get()
     val text = value?.toKString()
     stableRef.dispose()
     if (success != 0) {
-        callback(JavaScriptResult.Value(text))
+        callback.complete(JavaScriptResult.Value(text))
     } else {
-        callback(JavaScriptResult.Error(text ?: "JavaScript evaluation failed"))
+        callback.complete(JavaScriptResult.Error(text ?: "JavaScript evaluation failed"))
     }
 }
 
@@ -585,14 +699,13 @@ private fun onCookieResult(
     userData: COpaquePointer?,
     success: Int,
     value: CPointer<ByteVar>?,
-): Unit {
+) {
     val stableRef = userData?.asStableRef<CookieContinuation>() ?: return
-    val continuation = stableRef.get().continuation
+    val cookieContinuation = stableRef.get()
     val text = value?.toKString()
     stableRef.dispose()
-    if (!continuation.isActive) return
-    if (success != 0) continuation.resume(text)
-    else continuation.resumeWithException(IllegalStateException(text ?: "Cookie operation failed"))
+    if (success != 0) cookieContinuation.resumeSuccess(text)
+    else cookieContinuation.resumeError(IllegalStateException(text ?: "Cookie operation failed"))
 }
 
 private fun cookieHost(url: String): String {
@@ -625,8 +738,32 @@ private val wpeMessagingBridgeScript: String =
     })();
     """.trimIndent()
 
-private fun wpePersistentProfileDirectories(profile: WebViewProfile): Pair<String, String>? {
-    if (profile !is WebViewProfile.Persistent) return null
+private fun parseWpeCookie(element: JsonElement): WebViewCookie? = runCatching {
+    val item = element.jsonObject
+    val expires = item["expiresAtMillis"]?.jsonPrimitive?.longOrNull
+    WebViewCookie(
+        name = item.getValue("name").jsonPrimitive.contentOrNull.orEmpty(),
+        value = item.getValue("value").jsonPrimitive.contentOrNull.orEmpty(),
+        domain = item["domain"]?.jsonPrimitive?.contentOrNull,
+        path = item["path"]?.jsonPrimitive?.contentOrNull,
+        expiresAtMillis = expires?.takeIf { it >= 0 },
+        secure = item["secure"]?.jsonPrimitive?.booleanOrNull,
+        httpOnly = item["httpOnly"]?.jsonPrimitive?.booleanOrNull,
+        sameSite = when (item["sameSite"]?.jsonPrimitive?.intOrNull) {
+            0 -> WebViewCookieSameSite.None
+            1 -> WebViewCookieSameSite.Lax
+            2 -> WebViewCookieSameSite.Strict
+            else -> null
+        },
+    )
+}.getOrNull()
+
+private data class WpeProfilePaths(
+    val dataDir: String,
+    val cacheDir: String,
+)
+
+private fun wpePersistentProfilePaths(profile: WebViewProfile.Persistent): WpeProfilePaths {
     val safeName =
         profile.name.map { char ->
             if (char.isLetterOrDigit() || char == '.' || char == '_' || char == '-') char else '_'
@@ -639,19 +776,26 @@ private fun wpePersistentProfileDirectories(profile: WebViewProfile): Pair<Strin
         getenv("XDG_CACHE_HOME")?.toKString()?.takeIf(String::isNotBlank)
             ?: getenv("HOME")?.toKString()?.let { "$it/.cache" }
             ?: "/tmp"
-    val dataDirectory = "$dataHome/webview-kmp/profiles/wpe/$safeName"
-    val cacheDirectory = "$cacheHome/webview-kmp/profiles/wpe/$safeName"
-    check(system("mkdir -p -- '${dataDirectory.replace("'", "'\\''")}' '${cacheDirectory.replace("'", "'\\''")}'") == 0) {
+    return WpeProfilePaths(
+        dataDir = "$dataHome/webview-kmp/profiles/wpe/$safeName",
+        cacheDir = "$cacheHome/webview-kmp/profiles/wpe/$safeName",
+    )
+}
+
+private fun wpePersistentProfileDirectories(profile: WebViewProfile): Pair<String, String>? {
+    if (profile !is WebViewProfile.Persistent) return null
+    val (dataDir, cacheDir) = wpePersistentProfilePaths(profile)
+    check(system("mkdir -p -- '${dataDir.replace("'", "'\\''")}' '${cacheDir.replace("'", "'\\''")}'") == 0) {
         "Could not create WPE WebKit profile directories"
     }
-    return dataDirectory to cacheDirectory
+    return dataDir to cacheDir
 }
 
 @Composable
 public fun PlatformWebView(
     controller: WebViewController,
     modifier: Modifier,
-): Unit {
+) {
     when (controller) {
         is SystemWebViewController ->
             NativeView(

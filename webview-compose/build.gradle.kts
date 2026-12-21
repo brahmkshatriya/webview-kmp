@@ -1,5 +1,7 @@
 @file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
 
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     kotlin("multiplatform")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -15,6 +17,11 @@ val androidMinSdk = providers.gradleProperty("androidMinSdk").get().toInt()
 
 kotlin {
     explicitApi()
+    jvm {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+        }
+    }
     android {
         namespace = "dev.brahmkshatriya.webview.compose"
         compileSdk = androidCompileSdk
@@ -42,6 +49,7 @@ kotlin {
             }
         }
         androidMain.dependencies { api(project(":webview-android")) }
+        jvmMain.dependencies { api(project(":webview-jvm")) }
         wasmJsMain.dependencies { api(project(":webview-web")) }
         mingwX64Main.dependencies { api(project(":webview-windows")) }
 

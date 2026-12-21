@@ -28,6 +28,12 @@ jobs:
             name: Web (WasmJs)
             runner: ubuntu-24.04
             tasks: ':webview-core:compileKotlinWasmJs :webview-web:compileKotlinWasmJs :webview-compose:compileKotlinWasmJs'
+          - id: jvm-linux-x64
+            name: JVM (Linux x64)
+            runner: ubuntu-24.04
+            linux: true
+            expected_arch: x86_64
+            tasks: ':webview-core:jvmTest :webview-jvm:jvmTest :webview-compose:compileKotlinJvm'
           - id: linux-x64
             name: Linux x64
             runner: ubuntu-24.04
@@ -138,6 +144,7 @@ jobs:
             :webview-compose:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-android:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-ios:publishKotlinMultiplatformPublicationToReleaseShardRepository \
+            :webview-jvm:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-web:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-linux:publishKotlinMultiplatformPublicationToReleaseShardRepository \
             :webview-macos:publishKotlinMultiplatformPublicationToReleaseShardRepository \

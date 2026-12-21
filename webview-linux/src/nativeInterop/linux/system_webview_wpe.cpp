@@ -1,12 +1,16 @@
+#ifndef KTN_WPE_PIXEL_ONLY
 #define GL_GLEXT_PROTOTYPES
+#endif
 
 #include "system_webview_wpe.h"
 
+#ifndef KTN_WPE_PIXEL_ONLY
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <SDL3/SDL.h>
+#endif
 #include <gio/gio.h>
 #include <glib-object.h>
 #include <glib.h>
@@ -35,12 +39,17 @@ struct KtnWpeWebView {
     KtnWpeMessageCallback message_callback = nullptr;
     void *message_user_data = nullptr;
     WPEBuffer *buffer = nullptr;
+#ifndef KTN_WPE_PIXEL_ONLY
     GLuint texture = 0;
     GLuint framebuffer = 0;
     int texture_width = 0;
     int texture_height = 0;
     SDL_Cursor *custom_cursor = nullptr;
     bool texture_ready = false;
+#endif
+    bool pixels_dirty = false;
+    int last_pixel_width = 0;
+    int last_pixel_height = 0;
     bool reported_buffer = false;
     int width = 1;
     int height = 1;
@@ -98,6 +107,7 @@ static WebKitCookieManager *ktn_wpe_webview_cookie_manager(KtnWpeWebView *view) 
     return session ? webkit_network_session_get_cookie_manager(session) : nullptr;
 }
 
+#ifndef KTN_WPE_PIXEL_ONLY
 static SDL_Cursor *ktn_wpe_webview_system_cursor(SDL_SystemCursor type) {
     static SDL_Cursor *cursors[SDL_SYSTEM_CURSOR_COUNT] = {};
     if (!cursors[type]) cursors[type] = SDL_CreateSystemCursor(type);
@@ -195,6 +205,7 @@ static void ktn_wpe_webview_set_cursor_from_bytes(
     SDL_ShowCursor();
     SDL_SetCursor(cursor);
 }
+#endif
 
 static void ktn_wpe_webview_set_error(KtnWpeWebView *view, const char *message) {
     if (!view || view->error[0]) return;
@@ -245,7 +256,10 @@ static void ktn_wpe_webview_buffer_rendered(WPEView *, WPEBuffer *buffer, void *
     }
     ktn_wpe_webview_release_buffer(view);
     view->buffer = WPE_BUFFER(g_object_ref(buffer));
+#ifndef KTN_WPE_PIXEL_ONLY
     view->texture_ready = false;
+#endif
+    view->pixels_dirty = true;
 }
 
 static void ktn_wpe_webview_buffer_released(WPEView *, WPEBuffer *buffer, void *data) {
@@ -253,6 +267,7 @@ static void ktn_wpe_webview_buffer_released(WPEView *, WPEBuffer *buffer, void *
     if (view && view->buffer == buffer) ktn_wpe_webview_release_buffer(view);
 }
 
+#ifndef KTN_WPE_PIXEL_ONLY
 static bool ktn_wpe_webview_import_buffer(KtnWpeWebView *view) {
     if (!view) return false;
     if (view->texture_ready) return true;
@@ -318,6 +333,7 @@ static bool ktn_wpe_webview_import_buffer(KtnWpeWebView *view) {
     view->texture_ready = true;
     return true;
 }
+#endif
 
 static void ktn_wpe_webview_load_changed(
     WebKitWebView *web_view,
@@ -672,19 +688,23 @@ static unsigned int ktn_wpe_webview_keysym(long long key, unsigned int code_poin
     }
 }
 
+static void ktn_wpe_webview_apply_clipboard_text(KtnWpeWebView *view, const char *text) {
+    if (!view || !view->display || !text) return;
+    WPEClipboard *clipboard = wpe_display_get_clipboard(view->display);
+    if (!clipboard) return;
+    WPEClipboardContent *content = wpe_clipboard_content_new();
+    wpe_clipboard_content_set_text(content, text);
+    wpe_clipboard_set_content(clipboard, content);
+    wpe_clipboard_content_unref(content);
+}
+
+#ifndef KTN_WPE_PIXEL_ONLY
 static void ktn_wpe_webview_sync_system_clipboard_to_wpe(KtnWpeWebView *view) {
     if (!view || !view->display) return;
 
     char *text = SDL_GetClipboardText();
     if (!text) return;
-
-    WPEClipboard *clipboard = wpe_display_get_clipboard(view->display);
-    if (clipboard) {
-        WPEClipboardContent *content = wpe_clipboard_content_new();
-        wpe_clipboard_content_set_text(content, text);
-        wpe_clipboard_set_content(clipboard, content);
-        wpe_clipboard_content_unref(content);
-    }
+    ktn_wpe_webview_apply_clipboard_text(view, text);
     SDL_free(text);
 }
 
@@ -707,6 +727,65 @@ static const char *ktn_wpe_webview_current_drm_device(EGLDisplay display) {
     const char *primary_node = query_device(device, EGL_DRM_DEVICE_FILE_EXT);
     return primary_node && primary_node[0] ? primary_node : nullptr;
 }
+#else
+static WPEDRMDevice *ktn_wpe_no_drm_device(WPEDisplay *) {
+    return nullptr;
+}
+
+static WPEBufferFormats *ktn_wpe_no_buffer_formats(WPEDisplay *) {
+    return nullptr;
+}
+
+static gpointer ktn_wpe_no_egl_display(WPEDisplay *, GError **) {
+    return nullptr;
+}
+#endif
+
+static void ktn_wpe_webview_step(
+    KtnWpeWebView *view,
+    int width,
+    int height,
+    float device_scale
+) {
+    if (!view || !view->web_view) return;
+    if (width > 0 && height > 0) {
+        const float safe_scale = std::clamp(device_scale, 0.05f, 5.0f);
+        const int logical_width = std::max(1, static_cast<int>(std::lround(width / safe_scale)));
+        const int logical_height = std::max(1, static_cast<int>(std::lround(height / safe_scale)));
+        if (
+            view->width != width ||
+            view->height != height ||
+            view->logical_width != logical_width ||
+            view->logical_height != logical_height ||
+            std::fabs(view->scale - safe_scale) > 0.001f
+        ) {
+            view->width = width;
+            view->height = height;
+            view->logical_width = logical_width;
+            view->logical_height = logical_height;
+            view->scale = safe_scale;
+            view->pixels_dirty = true;
+            WPEToplevel *toplevel = wpe_view_get_toplevel(view->wpe_view);
+            if (toplevel) {
+                wpe_toplevel_scale_changed(toplevel, safe_scale);
+                wpe_toplevel_resize(toplevel, logical_width, logical_height);
+            } else {
+                wpe_view_resized(view->wpe_view, logical_width, logical_height);
+            }
+        }
+    }
+    if (!view->pending_uri.empty()) {
+        const std::string uri = std::move(view->pending_uri);
+        const std::vector<std::pair<std::string, std::string>> headers = std::move(view->pending_headers);
+        view->pending_uri.clear();
+        view->pending_headers.clear();
+        ktn_wpe_webview_load_uri_now(view, uri, headers);
+    }
+
+    for (int iteration = 0; iteration < 64; ++iteration) {
+        if (!g_main_context_iteration(nullptr, FALSE)) break;
+    }
+}
 
 extern "C" {
 
@@ -722,12 +801,13 @@ KtnWpeWebView *ktn_wpe_webview_create(
 ) {
     KtnWpeWebView *view = new KtnWpeWebView();
     view->debug = debug_logging != 0;
+    GError *display_error = nullptr;
+#ifndef KTN_WPE_PIXEL_ONLY
     const EGLDisplay egl_display = eglGetCurrentDisplay();
     if (egl_display == EGL_NO_DISPLAY) {
         ktn_wpe_webview_set_error(view, "WPE WebKit requires an EGL-backed SDL OpenGL context");
         return view;
     }
-    GError *display_error = nullptr;
     const char *drm_device = ktn_wpe_webview_current_drm_device(egl_display);
     view->display = drm_device
         ? wpe_display_headless_new_for_device(drm_device, &display_error)
@@ -735,6 +815,15 @@ KtnWpeWebView *ktn_wpe_webview_create(
     if (drm_device && view->debug) {
         std::fprintf(stderr, "webview-kmp WPE: using EGL DRM device %s\n", drm_device);
     }
+#else
+    view->display = wpe_display_headless_new();
+    if (view->display) {
+        WPEDisplayClass *display_class = WPE_DISPLAY_GET_CLASS(view->display);
+        display_class->get_drm_device = ktn_wpe_no_drm_device;
+        display_class->get_preferred_buffer_formats = ktn_wpe_no_buffer_formats;
+        display_class->get_egl_display = ktn_wpe_no_egl_display;
+    }
+#endif
     if (!view->display || !wpe_display_connect(view->display, &display_error)) {
         ktn_wpe_webview_set_error(
             view,
@@ -773,9 +862,11 @@ KtnWpeWebView *ktn_wpe_webview_create(
         return view;
     }
     g_object_set_data(G_OBJECT(view->wpe_view), "webview-kmp-wpe", view);
+#ifndef KTN_WPE_PIXEL_ONLY
     WPEViewClass *view_class = WPE_VIEW_GET_CLASS(view->wpe_view);
     view_class->set_cursor_from_name = ktn_wpe_webview_set_cursor_from_name;
     view_class->set_cursor_from_bytes = ktn_wpe_webview_set_cursor_from_bytes;
+#endif
     g_signal_connect(
         view->wpe_view,
         "buffer-rendered",
@@ -827,8 +918,10 @@ KtnWpeWebView *ktn_wpe_webview_create(
 
     wpe_view_set_visible(view->wpe_view, TRUE);
     wpe_view_map(view->wpe_view);
+#ifndef KTN_WPE_PIXEL_ONLY
     glGenTextures(1, &view->texture);
     glGenFramebuffers(1, &view->framebuffer);
+#endif
     if (uri && uri[0]) view->pending_uri = uri;
     return view;
 }
@@ -839,13 +932,17 @@ void ktn_wpe_webview_destroy(KtnWpeWebView *view) {
         g_signal_handlers_disconnect_by_data(view->wpe_view, view);
         g_object_set_data(G_OBJECT(view->wpe_view), "webview-kmp-wpe", nullptr);
     }
+#ifndef KTN_WPE_PIXEL_ONLY
     if (view->custom_cursor) {
         SDL_SetCursor(ktn_wpe_webview_system_cursor(SDL_SYSTEM_CURSOR_DEFAULT));
         SDL_DestroyCursor(view->custom_cursor);
     }
+#endif
     ktn_wpe_webview_release_buffer(view);
+#ifndef KTN_WPE_PIXEL_ONLY
     if (view->framebuffer) glDeleteFramebuffers(1, &view->framebuffer);
     if (view->texture) glDeleteTextures(1, &view->texture);
+#endif
     if (view->web_view) {
         WebKitUserContentManager *content_manager =
             webkit_web_view_get_user_content_manager(view->web_view);
@@ -893,41 +990,16 @@ int ktn_wpe_webview_render(
     int height,
     float device_scale
 ) {
+#ifdef KTN_WPE_PIXEL_ONLY
+    (void)view;
+    (void)framebuffer;
+    (void)width;
+    (void)height;
+    (void)device_scale;
+    return 0;
+#else
     if (!view || !view->web_view || width <= 0 || height <= 0) return 0;
-    const float safe_scale = std::clamp(device_scale, 0.05f, 5.0f);
-    const int logical_width = std::max(1, static_cast<int>(std::lround(width / safe_scale)));
-    const int logical_height = std::max(1, static_cast<int>(std::lround(height / safe_scale)));
-    if (
-        view->width != width ||
-        view->height != height ||
-        view->logical_width != logical_width ||
-        view->logical_height != logical_height ||
-        std::fabs(view->scale - safe_scale) > 0.001f
-    ) {
-        view->width = width;
-        view->height = height;
-        view->logical_width = logical_width;
-        view->logical_height = logical_height;
-        view->scale = safe_scale;
-        WPEToplevel *toplevel = wpe_view_get_toplevel(view->wpe_view);
-        if (toplevel) {
-            wpe_toplevel_scale_changed(toplevel, safe_scale);
-            wpe_toplevel_resize(toplevel, logical_width, logical_height);
-        } else {
-            wpe_view_resized(view->wpe_view, logical_width, logical_height);
-        }
-    }
-    if (!view->pending_uri.empty()) {
-        const std::string uri = std::move(view->pending_uri);
-        const std::vector<std::pair<std::string, std::string>> headers = std::move(view->pending_headers);
-        view->pending_uri.clear();
-        view->pending_headers.clear();
-        ktn_wpe_webview_load_uri_now(view, uri, headers);
-    }
-
-    for (int iteration = 0; iteration < 64; ++iteration) {
-        if (!g_main_context_iteration(nullptr, FALSE)) break;
-    }
+    ktn_wpe_webview_step(view, width, height, device_scale);
     if (!ktn_wpe_webview_import_buffer(view)) {
         glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(framebuffer));
         glViewport(0, 0, width, height);
@@ -964,10 +1036,79 @@ int ktn_wpe_webview_render(
         return 0;
     }
     return 1;
+#endif
 }
 
-int ktn_wpe_webview_render_pixels(KtnWpeWebView *, void *, int, int, int, float) {
-    return 0;
+int ktn_wpe_webview_render_pixels(
+    KtnWpeWebView *view,
+    void *pixels,
+    int width,
+    int height,
+    int stride,
+    float device_scale
+) {
+    if (!view || !view->web_view) return 0;
+    ktn_wpe_webview_step(view, width, height, device_scale);
+    if (!pixels || width <= 0 || height <= 0 || stride < width * 4 || !view->buffer) {
+        return 0;
+    }
+    if (
+        !view->pixels_dirty &&
+        view->last_pixel_width == width &&
+        view->last_pixel_height == height
+    ) {
+        return 0;
+    }
+
+    GError *error = nullptr;
+    GBytes *bytes = wpe_buffer_import_to_pixels(view->buffer, &error);
+    if (!bytes) {
+        ktn_wpe_webview_set_error(
+            view,
+            error ? error->message : "Could not read pixels from the WPE buffer"
+        );
+        g_clear_error(&error);
+        return 0;
+    }
+
+    std::size_t byte_count = 0;
+    const auto *src_pixels = static_cast<const unsigned char *>(g_bytes_get_data(bytes, &byte_count));
+    const int src_width = wpe_buffer_get_width(view->buffer);
+    const int src_height = wpe_buffer_get_height(view->buffer);
+    const std::size_t src_stride = src_height > 0 ? byte_count / static_cast<std::size_t>(src_height) : 0;
+    if (!src_pixels || src_width <= 0 || src_height <= 0 || src_stride < static_cast<std::size_t>(src_width) * 4) {
+        ktn_wpe_webview_set_error(view, "WPE returned an invalid pixel buffer");
+        return 0;
+    }
+
+    auto *destination = static_cast<unsigned char *>(pixels);
+    if (src_width == width && src_height == height) {
+        for (int row = 0; row < height; ++row) {
+            std::memcpy(
+                destination + static_cast<std::size_t>(row) * stride,
+                src_pixels + static_cast<std::size_t>(row) * src_stride,
+                static_cast<std::size_t>(width) * 4
+            );
+        }
+    } else {
+        for (int row = 0; row < height; ++row) {
+            const int src_y = std::min(src_height - 1, row * src_height / height);
+            const auto *src_row = src_pixels + static_cast<std::size_t>(src_y) * src_stride;
+            auto *dst_row = destination + static_cast<std::size_t>(row) * stride;
+            for (int col = 0; col < width; ++col) {
+                const int src_x = std::min(src_width - 1, col * src_width / width);
+                std::memcpy(
+                    dst_row + static_cast<std::size_t>(col) * 4,
+                    src_row + static_cast<std::size_t>(src_x) * 4,
+                    4
+                );
+            }
+        }
+    }
+    view->pixels_dirty = false;
+    view->last_pixel_width = width;
+    view->last_pixel_height = height;
+    return 1;
 }
 
 void ktn_wpe_webview_load_uri(KtnWpeWebView *view, const char *uri) {
@@ -1364,12 +1505,14 @@ void ktn_wpe_webview_key(
         !(modifiers & WPE_MODIFIER_KEYBOARD_ALT);
     const bool meta_shortcut = modifiers & WPE_MODIFIER_KEYBOARD_META;
 
+#ifndef KTN_WPE_PIXEL_ONLY
     // The offscreen backend uses a headless WPE display, so WebKit's clipboard is not connected
     // to the SDL window's desktop clipboard. Populate the WPE clipboard immediately before a
     // paste shortcut and then let WebKit process Ctrl+V normally.
     if (pressed && control_shortcut && compose_key == 9) {
         ktn_wpe_webview_sync_system_clipboard_to_wpe(view);
     }
+#endif
 
     if (
         !code_point &&
@@ -1394,6 +1537,10 @@ void ktn_wpe_webview_key(
     if (!event) return;
     wpe_view_event(view->wpe_view, event);
     wpe_event_unref(event);
+}
+
+void ktn_wpe_webview_set_clipboard_text(KtnWpeWebView *view, const char *text) {
+    ktn_wpe_webview_apply_clipboard_text(view, text);
 }
 
 } // extern "C"

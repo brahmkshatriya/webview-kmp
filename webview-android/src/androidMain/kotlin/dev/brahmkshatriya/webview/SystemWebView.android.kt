@@ -11,9 +11,11 @@ import android.os.Looper
 import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.ProfileStore
@@ -22,12 +24,19 @@ import androidx.webkit.WebViewFeature
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** Android's framework WebView provider. No browser engine is packaged by this library. */
 public object SystemWebViewBackend : WebViewBackendProvider {
@@ -54,6 +63,7 @@ public object SystemWebViewBackend : WebViewBackendProvider {
             },
         )
 
+    @SuppressLint("WebViewApiAvailability") // WebViewBackendProvider.availability() has no Context for WebViewCompat.getCurrentWebViewPackage(context)
     override fun availability(): WebViewBackendAvailability =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
@@ -78,6 +88,33 @@ public object SystemWebViewBackend : WebViewBackendProvider {
         return SystemWebViewController(config)
     }
 
+    override suspend fun clearData(profile: WebViewProfile) {
+        when (profile) {
+            WebViewProfile.Default -> onAndroidMain {
+                clearAndroidCookieManagerSync(CookieManager.getInstance())
+                runCatching { WebStorage.getInstance().deleteAllData() }
+            }
+            WebViewProfile.Ephemeral -> sweepAndroidEphemeralProfiles()
+            is WebViewProfile.Persistent -> {
+                if (!supportsProfiles()) return
+                val androidName = profile.androidProfileName() ?: return
+                onAndroidMain {
+                    clearAndroidProfileDataSync(androidName)
+                }
+            }
+        }
+    }
+
+    override suspend fun deleteProfile(profile: WebViewProfile) {
+        clearData(profile)
+        if (profile is WebViewProfile.Persistent && supportsProfiles()) {
+            val androidName = profile.androidProfileName() ?: return
+            onAndroidMain {
+                runCatching { ProfileStore.getInstance().deleteProfile(androidName) }
+            }
+        }
+    }
+
     private fun supportsProfiles(): Boolean =
         WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 }
@@ -90,12 +127,21 @@ public class SystemWebViewController public constructor(
 ) : WebViewController {
     private val mutableStates = MutableStateFlow(WebViewState())
     private val mutableMessages = MutableSharedFlow<WebViewMessage>(extraBufferCapacity = 64)
-    private val pendingCommands = mutableListOf<(WebView) -> Unit>()
+    private val pendingLock = Any()
+    private val pendingCommands = mutableListOf<PendingCommand>()
+    private val pendingAborts = ConcurrentHashMap<Long, () -> Unit>()
+    private val requestSeq = AtomicLong(0L)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val androidProfileName: String? = config.profile.androidProfileName()
     private var profileCookieManager: CookieManager? = null
+    @Volatile
     private var nativeView: WebView? = null
-    private var closed: Boolean = false
+    private val closed = AtomicBoolean(false)
+
+    private class PendingCommand(
+        val execute: (WebView) -> Unit,
+        val abort: () -> Unit = {},
+    )
 
     override val backendId: WebViewBackendId = WebViewBackendId.System
     override val capabilities: WebViewCapabilities = SystemWebViewBackend.capabilities
@@ -105,24 +151,30 @@ public class SystemWebViewController public constructor(
     override val messages: Flow<WebViewMessage> = mutableMessages
     override val profile: WebViewProfile = config.profile
     override val cookies: WebViewCookieStore =
-        AndroidCookieStore {
-            if (config.profile == WebViewProfile.Default) {
-                CookieManager.getInstance()
-            } else {
-                profileCookieManager
-            }
-        }
+        AndroidCookieStore(
+            managerProvider = {
+                if (config.profile == WebViewProfile.Default) {
+                    CookieManager.getInstance()
+                } else {
+                    profileCookieManager
+                }
+            },
+            isClosed = { closed.get() },
+            registerAbort = ::registerPendingAbort,
+        )
 
     init {
         config.initialUrl?.takeIf(String::isNotBlank)?.let { url ->
             val initialHeaders = config.initialHeaders.toMap()
-            pendingCommands += { view ->
-                if (initialHeaders.isEmpty()) view.loadUrl(url) else view.loadUrl(url, initialHeaders)
-            }
+            pendingCommands += PendingCommand(
+                execute = { view ->
+                    if (initialHeaders.isEmpty()) view.loadUrl(url) else view.loadUrl(url, initialHeaders)
+                },
+            )
         }
     }
 
-    override fun loadUrl(url: String, headers: Map<String, String>): Unit {
+    override fun loadUrl(url: String, headers: Map<String, String>) {
         require(url.isNotBlank()) { "URL must not be blank" }
         validateWebViewRequestHeaders(headers)
         val headerCopy = headers.toMap()
@@ -131,13 +183,13 @@ public class SystemWebViewController public constructor(
         }
     }
 
-    override fun loadHtml(html: String, baseUrl: String?): Unit {
+    override fun loadHtml(html: String, baseUrl: String?) {
         withView { view -> view.loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", null) }
     }
 
-    override fun reload(): Unit = withView(WebView::reload)
+    override fun reload(): Unit = withView { it.reload() }
 
-    override fun stopLoading(): Unit = withView(WebView::stopLoading)
+    override fun stopLoading(): Unit = withView { it.stopLoading() }
 
     override fun goBack(): Unit = withView { if (it.canGoBack()) it.goBack() }
 
@@ -146,13 +198,35 @@ public class SystemWebViewController public constructor(
     override fun evaluateJavaScript(
         script: String,
         callback: (JavaScriptResult) -> Unit,
-    ): Unit {
-        withView { view ->
-            view.evaluateJavascript(script) { value -> callback(JavaScriptResult.Value(value)) }
+    ) {
+        check(!closed.get()) { "WebViewController is closed" }
+        val id = requestSeq.incrementAndGet()
+        val invoked = AtomicBoolean(false)
+        val complete: (JavaScriptResult) -> Unit = { result ->
+            if (invoked.compareAndSet(false, true)) {
+                pendingAborts.remove(id)
+                callback(result)
+            }
+        }
+        pendingAborts[id] = { complete(JavaScriptResult.Error("WebViewController is closed")) }
+        if (closed.get()) {
+            pendingAborts.remove(id)?.invoke()
+            return
+        }
+        withView(
+            onAbort = { pendingAborts.remove(id)?.invoke() },
+        ) { view ->
+            if (closed.get()) {
+                complete(JavaScriptResult.Error("WebViewController is closed"))
+                return@withView
+            }
+            view.evaluateJavascript(script) { value ->
+                complete(JavaScriptResult.Value(value))
+            }
         }
     }
 
-    override fun postMessage(data: String): Unit {
+    override fun postMessage(data: String) {
         val quoted = JSONObject.quote(data)
         withView { view ->
             view.evaluateJavascript(
@@ -170,10 +244,10 @@ public class SystemWebViewController public constructor(
         }
     }
 
-    override fun close(): Unit {
-        if (closed) return
-        closed = true
-        pendingCommands.clear()
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        drainPendingCommands()
+        failAllPending()
         val view = nativeView
         nativeView = null
         if (view != null) {
@@ -183,15 +257,43 @@ public class SystemWebViewController public constructor(
         }
     }
 
+    override suspend fun clearData() {
+        check(!closed.get()) { "WebViewController is closed" }
+        try {
+            cookies.clear()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+        onAndroidMain(
+            isClosed = { closed.get() },
+            registerAbort = ::registerPendingAbort,
+        ) {
+            if (config.profile == WebViewProfile.Default) {
+                clearAndroidCookieManagerSync(CookieManager.getInstance())
+                runCatching { WebStorage.getInstance().deleteAllData() }
+            } else if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) && androidProfileName != null) {
+                clearAndroidProfileDataSync(androidProfileName)
+            }
+            runCatching { nativeView?.clearCache(true) }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     internal fun attach(context: Context): WebView {
-        check(!closed) { "WebViewController is closed" }
+        check(!closed.get()) { "WebViewController is closed" }
         nativeView?.let { return it }
+
+        if (config.profile == WebViewProfile.Ephemeral && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            sweepAndroidEphemeralProfilesSync(excludeProfileName = androidProfileName)
+        }
 
         val view = WebView(context)
         androidProfileName?.let { profileName ->
-            WebViewCompat.setProfile(view, profileName)
-            profileCookieManager = WebViewCompat.getProfile(view).cookieManager
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                WebViewCompat.setProfile(view, profileName)
+                profileCookieManager = WebViewCompat.getProfile(view).cookieManager
+            }
         }
         nativeView = view
         view.settings.javaScriptEnabled = config.javaScript == JavaScriptMode.Enabled
@@ -213,25 +315,34 @@ public class SystemWebViewController public constructor(
         view.webViewClient = createWebViewClient()
         view.webChromeClient = createWebChromeClient()
 
-        val commands = pendingCommands.toList()
-        pendingCommands.clear()
-        commands.forEach { it(view) }
+        val commands = synchronized(pendingLock) {
+            val list = pendingCommands.toList()
+            pendingCommands.clear()
+            list
+        }
+        if (closed.get()) {
+            commands.forEach { it.abort() }
+            failAllPending()
+            return view
+        }
+        commands.forEach { it.execute(view) }
         updateState(view)
         return view
     }
 
-    internal fun detach(view: WebView): Unit {
+    internal fun detach(view: WebView) {
         if (nativeView !== view) return
         nativeView = null
+        failAllPending()
         destroyView(view, deleteEphemeralProfile = false)
     }
 
-    private fun destroyView(view: WebView, deleteEphemeralProfile: Boolean): Unit {
+    private fun destroyView(view: WebView, deleteEphemeralProfile: Boolean) {
         val destroy = {
             view.stopLoading()
             view.removeJavascriptInterface("webviewKmp")
             view.webChromeClient = null
-            view.webViewClient = WebViewClient()
+            view.webViewClient = DetachedWebViewClient
             view.destroy()
             profileCookieManager = null
             if (deleteEphemeralProfile) scheduleEphemeralProfileDeletion()
@@ -239,16 +350,20 @@ public class SystemWebViewController public constructor(
         if (Looper.myLooper() == Looper.getMainLooper()) destroy() else mainHandler.post(destroy)
     }
 
-    private fun scheduleEphemeralProfileDeletion(attempt: Int = 0): Unit {
+    private fun scheduleEphemeralProfileDeletion(attempt: Int = 0) {
         val profileName = androidProfileName ?: return
         mainHandler.post {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return@post
+            if (attempt == 0) {
+                runCatching { clearAndroidProfileDataSync(profileName) }
+            }
             try {
                 ProfileStore.getInstance().deleteProfile(profileName)
             } catch (failure: IllegalStateException) {
-                if (attempt < 3) {
+                if (attempt < EPHEMERAL_DELETE_BACKOFF_MS.size) {
                     mainHandler.postDelayed(
                         { scheduleEphemeralProfileDeletion(attempt + 1) },
-                        50L * (attempt + 1),
+                        EPHEMERAL_DELETE_BACKOFF_MS[attempt],
                     )
                 } else {
                     Log.w(TAG, "Could not delete ephemeral WebView profile $profileName", failure)
@@ -257,16 +372,61 @@ public class SystemWebViewController public constructor(
         }
     }
 
-    private fun withView(command: (WebView) -> Unit): Unit {
-        check(!closed) { "WebViewController is closed" }
+    private fun withView(
+        onAbort: (() -> Unit)? = null,
+        command: (WebView) -> Unit,
+    ) {
+        check(!closed.get()) { "WebViewController is closed" }
         val view = nativeView
         if (view == null) {
-            pendingCommands += command
+            synchronized(pendingLock) {
+                pendingCommands += PendingCommand(command, onAbort ?: {})
+            }
+            if (closed.get()) {
+                drainPendingCommands()
+            }
             return
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) command(view) else view.post { command(view) }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (closed.get()) {
+                onAbort?.invoke()
+            } else {
+                command(view)
+            }
+        } else {
+            view.post {
+                if (closed.get() || nativeView !== view) {
+                    onAbort?.invoke()
+                } else {
+                    command(view)
+                }
+            }
+        }
     }
 
+    private fun registerPendingAbort(abort: () -> Unit): () -> Unit {
+        val id = requestSeq.incrementAndGet()
+        pendingAborts[id] = abort
+        return { pendingAborts.remove(id) }
+    }
+
+    private fun drainPendingCommands() {
+        val drained = synchronized(pendingLock) {
+            val list = pendingCommands.toList()
+            pendingCommands.clear()
+            list
+        }
+        drained.forEach { it.abort() }
+    }
+
+    private fun failAllPending() {
+        val keys = pendingAborts.keys.toList()
+        for (key in keys) {
+            pendingAborts.remove(key)?.invoke()
+        }
+    }
+
+    @SuppressLint("MissingOnRenderProcessGone") // onRenderProcessGone is implemented; webkit 1.17.1 lint flags Kotlin ': WebViewClient()' super calls
     private fun createWebViewClient(): WebViewClient =
         object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -285,12 +445,12 @@ public class SystemWebViewController public constructor(
                     ),
                 )
 
-            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?): Unit {
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 updateState(view, url = url, loading = true, progress = 0f, error = null)
                 injectScripts(view, WebViewUserScriptInjectionTime.DocumentStart)
             }
 
-            override fun onPageFinished(view: WebView, url: String?): Unit {
+            override fun onPageFinished(view: WebView, url: String?) {
                 injectScripts(view, WebViewUserScriptInjectionTime.DocumentEnd)
                 updateState(view, url = url, loading = false, progress = 1f)
             }
@@ -299,13 +459,29 @@ public class SystemWebViewController public constructor(
                 view: WebView,
                 request: WebResourceRequest,
                 error: WebResourceError,
-            ): Unit {
+            ) {
                 if (request.isForMainFrame) {
                     updateState(
                         view,
                         error = error.description?.toString() ?: "WebView load failed",
                     )
                 }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: RenderProcessGoneDetail,
+            ): Boolean {
+                val crashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail.didCrash()
+                val reason = if (crashed) {
+                    "WebView render process crashed"
+                } else {
+                    "WebView render process was killed"
+                }
+                Log.w(TAG, reason)
+                updateState(view, loading = false, error = reason)
+                detach(view)
+                return true
             }
         }
 
@@ -317,9 +493,11 @@ public class SystemWebViewController public constructor(
             WebViewNavigationDecision.Allow -> false
             WebViewNavigationDecision.Cancel -> true
             WebViewNavigationDecision.OpenExternally -> {
+                @Suppress("AndroidLintUseKtx") // core-ktx is not a dependency of webview-android
+                val targetUri = Uri.parse(request.url)
                 runCatching {
                     view.context.startActivity(
-                        Intent(Intent.ACTION_VIEW, Uri.parse(request.url))
+                        Intent(Intent.ACTION_VIEW, targetUri)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                     )
                 }
@@ -330,7 +508,7 @@ public class SystemWebViewController public constructor(
     private fun injectScripts(
         view: WebView,
         injectionTime: WebViewUserScriptInjectionTime,
-    ): Unit {
+    ) {
         config.userScripts
             .asSequence()
             .filter { it.injectionTime == injectionTime }
@@ -339,11 +517,11 @@ public class SystemWebViewController public constructor(
 
     private fun createWebChromeClient(): WebChromeClient =
         object : WebChromeClient() {
-            override fun onProgressChanged(view: WebView, newProgress: Int): Unit {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
                 updateState(view, progress = (newProgress / 100f).coerceIn(0f, 1f))
             }
 
-            override fun onReceivedTitle(view: WebView, title: String?): Unit {
+            override fun onReceivedTitle(view: WebView, title: String?) {
                 updateState(view, title = title)
             }
         }
@@ -355,7 +533,7 @@ public class SystemWebViewController public constructor(
         loading: Boolean = view.progress < 100,
         progress: Float = (view.progress / 100f).coerceIn(0f, 1f),
         error: String? = state.error,
-    ): Unit {
+    ) {
         mutableStates.value =
             WebViewState(
                 url = url,
@@ -373,10 +551,106 @@ public class SystemWebViewController public constructor(
     }
 }
 
+private const val EPHEMERAL_PROFILE_PREFIX: String = "webview-kmp-ephemeral-"
+private val EPHEMERAL_DELETE_BACKOFF_MS: LongArray = longArrayOf(100L, 250L, 500L, 1000L, 1500L)
+private val androidMainHandler: Handler = Handler(Looper.getMainLooper())
+
+private suspend fun <T> onAndroidMain(
+    isClosed: () -> Boolean = { false },
+    registerAbort: (() -> Unit) -> () -> Unit = { {} },
+    block: () -> T,
+): T = suspendCancellableCoroutine { continuation ->
+    if (isClosed()) {
+        if (continuation.isActive) {
+            continuation.resumeWithException(IllegalStateException("WebViewController is closed"))
+        }
+        return@suspendCancellableCoroutine
+    }
+    val completed = AtomicBoolean(false)
+    var unregister: () -> Unit = {}
+    val finishError: (Throwable) -> Unit = { t ->
+        if (completed.compareAndSet(false, true)) {
+            unregister()
+            if (continuation.isActive) continuation.resumeWithException(t)
+        }
+    }
+    unregister = registerAbort {
+        finishError(IllegalStateException("WebViewController is closed"))
+    }
+    continuation.invokeOnCancellation {
+        completed.set(true)
+        unregister()
+    }
+    if (isClosed()) {
+        finishError(IllegalStateException("WebViewController is closed"))
+        return@suspendCancellableCoroutine
+    }
+    val run = {
+        if (isClosed()) {
+            finishError(IllegalStateException("WebViewController is closed"))
+        } else {
+            try {
+                val result = block()
+                if (completed.compareAndSet(false, true)) {
+                    unregister()
+                    if (continuation.isActive) continuation.resume(result)
+                }
+            } catch (t: Throwable) {
+                finishError(t)
+            }
+        }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) run() else androidMainHandler.post(run)
+}
+
+private fun clearAndroidCookieManagerSync(manager: CookieManager) {
+    runCatching {
+        manager.removeAllCookies {
+            runCatching { manager.flush() }
+        }
+    }
+}
+
+private fun clearAndroidProfileDataSync(profileName: String) {
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+    runCatching {
+        ProfileStore.getInstance().getProfile(profileName)?.let { profile ->
+            clearAndroidCookieManagerSync(profile.cookieManager)
+            runCatching { profile.webStorage.deleteAllData() }
+        }
+    }
+}
+
+private fun sweepAndroidEphemeralProfilesSync(excludeProfileName: String? = null) {
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+    val store = runCatching { ProfileStore.getInstance() }.getOrNull() ?: return
+    val names = runCatching { store.allProfileNames }.getOrNull().orEmpty()
+    for (name in names) {
+        if (!name.startsWith(EPHEMERAL_PROFILE_PREFIX) || name == excludeProfileName) continue
+        clearAndroidProfileDataSync(name)
+        runCatching { store.deleteProfile(name) }
+    }
+}
+
+@SuppressLint("MissingOnRenderProcessGone") // onRenderProcessGone is implemented; webkit 1.17.1 lint flags Kotlin ': WebViewClient()' super calls
+private object DetachedWebViewClient : WebViewClient() {
+    override fun onRenderProcessGone(
+        view: WebView,
+        detail: RenderProcessGoneDetail,
+    ): Boolean = true
+}
+
+private suspend fun sweepAndroidEphemeralProfiles() {
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
+    onAndroidMain {
+        sweepAndroidEphemeralProfilesSync()
+    }
+}
+
 private fun WebViewProfile.androidProfileName(): String? =
     when (this) {
         WebViewProfile.Default -> null
-        WebViewProfile.Ephemeral -> "webview-kmp-ephemeral-${UUID.randomUUID()}"
+        WebViewProfile.Ephemeral -> "$EPHEMERAL_PROFILE_PREFIX${UUID.randomUUID()}"
         is WebViewProfile.Persistent ->
             "webview-kmp-${UUID.nameUUIDFromBytes("persistent:$name".toByteArray())}"
     }
@@ -392,7 +666,7 @@ private class AndroidMessageBridge(
 public fun PlatformWebView(
     controller: WebViewController,
     modifier: Modifier,
-): Unit {
+) {
     val systemController =
         controller as? SystemWebViewController
             ?: error("The selected backend cannot be rendered by AndroidView")

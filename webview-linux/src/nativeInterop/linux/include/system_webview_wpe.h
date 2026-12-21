@@ -168,6 +168,7 @@ void ktn_wpe_webview_key(
     int pressed,
     unsigned int modifiers
 );
+void ktn_wpe_webview_set_clipboard_text(KtnWpeWebView *view, const char *text);
 
 #ifdef __cplusplus
 }

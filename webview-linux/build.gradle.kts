@@ -28,6 +28,7 @@ val linuxArm64BridgeArchive = linuxArm64BridgeDir.map { it.file("libwebview-kmp-
 val linuxArm64HeaderOverlay = linuxArm64BridgeDir.map { it.dir("include-overlay") }
 
 val compileLinuxX64WpeBridge = tasks.register<Exec>("compileLinuxX64WpeBridge") {
+    description = "Compiles the Linux x86_64 WPE WebKit native C++ bridge object."
     inputs.files(
         linuxInteropDir.file("system_webview_wpe.cpp"),
         linuxInteropIncludeDir.file("system_webview_wpe.h"),
@@ -61,6 +62,7 @@ val compileLinuxX64WpeBridge = tasks.register<Exec>("compileLinuxX64WpeBridge") 
 }
 
 val archiveLinuxX64WpeBridge = tasks.register<Exec>("archiveLinuxX64WpeBridge") {
+    description = "Archives the Linux x86_64 WPE WebKit native C++ bridge static library."
     dependsOn(compileLinuxX64WpeBridge)
     inputs.file(linuxX64BridgeObject)
     outputs.file(linuxX64BridgeArchive)
@@ -86,6 +88,7 @@ val archiveLinuxX64WpeBridge = tasks.register<Exec>("archiveLinuxX64WpeBridge") 
 }
 
 val compileLinuxArm64WpeBridge = tasks.register<Exec>("compileLinuxArm64WpeBridge") {
+    description = "Compiles the Linux arm64 WPE WebKit native C++ bridge object."
     inputs.files(
         linuxInteropDir.file("system_webview_wpe.cpp"),
         linuxInteropIncludeDir.file("system_webview_wpe.h"),
@@ -141,6 +144,7 @@ val compileLinuxArm64WpeBridge = tasks.register<Exec>("compileLinuxArm64WpeBridg
 }
 
 val archiveLinuxArm64WpeBridge = tasks.register<Exec>("archiveLinuxArm64WpeBridge") {
+    description = "Archives the Linux arm64 WPE WebKit native C++ bridge static library."
     dependsOn(compileLinuxArm64WpeBridge)
     inputs.file(linuxArm64BridgeObject)
     outputs.file(linuxArm64BridgeArchive)

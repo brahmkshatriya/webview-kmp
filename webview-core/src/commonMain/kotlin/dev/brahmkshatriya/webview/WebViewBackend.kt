@@ -28,6 +28,20 @@ public interface WebViewBackendProvider {
     public fun availability(): WebViewBackendAvailability
 
     public fun create(config: WebViewConfig = WebViewConfig()): WebViewController
+
+    /**
+     * Clears stored site data (cookies, web storage, caches) associated with [profile].
+     *
+     * Passing [WebViewProfile.Ephemeral] sweeps any orphaned ephemeral profiles left behind
+     * by previous sessions.
+     */
+    public suspend fun clearData(profile: WebViewProfile): Unit = Unit
+
+    /**
+     * Permanently deletes stored profile state for [profile] (or sweeps orphaned ephemeral
+     * profiles when passed [WebViewProfile.Ephemeral]).
+     */
+    public suspend fun deleteProfile(profile: WebViewProfile): Unit = clearData(profile)
 }
 
 public data class WebViewBackendAttempt(
@@ -77,36 +91,33 @@ public class WebViewBackendSelector(
                 attempts += WebViewBackendAttempt(id, "provider is not registered")
                 continue
             }
-            when (val availability = provider.availability()) {
-                WebViewBackendAvailability.Available -> {
-                    val missing =
-                        effectiveRequired.filterNot { capability ->
-                            capability in provider.capabilities
-                        }
-                    if (missing.isNotEmpty()) {
-                        attempts +=
-                            WebViewBackendAttempt(
-                                id,
-                                "missing capabilities: ${missing.joinToString()}",
-                            )
-                        continue
-                    }
-                    try {
-                        return provider.create(config)
-                    } catch (t: Throwable) {
-                        attempts +=
-                            WebViewBackendAttempt(
-                                id,
-                                t.message ?: t::class.simpleName ?: "creation failed",
-                            )
-                    }
-                }
-
-                is WebViewBackendAvailability.Unavailable -> {
-                    attempts += WebViewBackendAttempt(id, availability.reason)
-                }
-            }
+            tryCreate(id, provider, effectiveRequired, config, attempts)?.let { return it }
         }
         throw NoWebViewBackendException(attempts)
+    }
+
+    private fun tryCreate(
+        id: WebViewBackendId,
+        provider: WebViewBackendProvider,
+        effectiveRequired: Set<WebViewCapability>,
+        config: WebViewConfig,
+        attempts: MutableList<WebViewBackendAttempt>,
+    ): WebViewController? {
+        val availability = provider.availability()
+        if (availability is WebViewBackendAvailability.Unavailable) {
+            attempts += WebViewBackendAttempt(id, availability.reason)
+            return null
+        }
+        val missing = effectiveRequired.filterNot { it in provider.capabilities }
+        if (missing.isNotEmpty()) {
+            attempts += WebViewBackendAttempt(id, "missing capabilities: ${missing.joinToString()}")
+            return null
+        }
+        return try {
+            provider.create(config)
+        } catch (t: Throwable) {
+            attempts += WebViewBackendAttempt(id, t.message ?: t::class.simpleName ?: "creation failed")
+            null
+        }
     }
 }

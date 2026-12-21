@@ -1,5 +1,6 @@
 package dev.brahmkshatriya.webview
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -66,6 +67,16 @@ public interface WebViewController {
     /** Cookie jar used by this controller's browser profile/session. */
     public val cookies: WebViewCookieStore
         get() = UnsupportedWebViewCookieStore
+
+    /** Clears site data (cookies, web storage, caches) for this controller's active profile/session. */
+    public suspend fun clearData() {
+        try {
+            cookies.clear()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
 
     public fun loadUrl(url: String, headers: Map<String, String> = emptyMap())
 

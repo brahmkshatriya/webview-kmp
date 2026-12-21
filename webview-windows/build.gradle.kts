@@ -64,6 +64,7 @@ val prepareWebView2Sdk = tasks.register("prepareWebView2Sdk") {
 }
 
 val compileWindowsWebView2Bridge = tasks.register<Exec>("compileWindowsWebView2Bridge") {
+    description = "Compiles the Windows WebView2 native C++ bridge object for mingwX64."
     dependsOn(prepareWebView2Sdk)
     inputs.files(
         windowsInteropDir.file("system_webview2.cpp"),
@@ -91,6 +92,7 @@ val compileWindowsWebView2Bridge = tasks.register<Exec>("compileWindowsWebView2B
 }
 
 val archiveWindowsWebView2Bridge = tasks.register<Exec>("archiveWindowsWebView2Bridge") {
+    description = "Archives the Windows WebView2 native C++ bridge static library for mingwX64."
     dependsOn(compileWindowsWebView2Bridge)
     inputs.file(windowsBridgeObject)
     outputs.file(windowsBridgeArchive)

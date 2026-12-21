@@ -1,8 +1,12 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 
 package dev.brahmkshatriya.webview
 
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.suspendCancellableCoroutine
 import platform.Foundation.NSDate
 import platform.Foundation.NSHTTPCookie
@@ -20,6 +24,8 @@ import platform.WebKit.WKWebsiteDataStore
 
 internal class AppleCookieStore(
     private val store: WKHTTPCookieStore = WKWebsiteDataStore.defaultDataStore().httpCookieStore,
+    private val isClosed: () -> Boolean = { false },
+    private val registerAbort: (() -> Unit) -> () -> Unit = { {} },
 ) : WebViewCookieStore {
 
     override suspend fun get(url: String): List<WebViewCookie> {
@@ -32,9 +38,9 @@ internal class AppleCookieStore(
     override suspend fun set(url: String, cookie: WebViewCookie) {
         val target = NSURL.URLWithString(url) ?: error("Invalid URL: $url")
         val native = cookie.toNativeCookie(target)
-        suspendCancellableCoroutine { continuation ->
+        awaitStoreCallback<Unit> { complete ->
             store.setCookie(native) {
-                if (continuation.isActive) continuation.resume(Unit)
+                complete(Unit)
             }
         }
     }
@@ -55,18 +61,54 @@ internal class AppleCookieStore(
     }
 
     private suspend fun allNativeCookies(): List<NSHTTPCookie> =
-        suspendCancellableCoroutine { continuation ->
+        awaitStoreCallback { complete ->
             store.getAllCookies { cookies ->
-                if (continuation.isActive) continuation.resume(cookies.orEmpty().filterIsInstance<NSHTTPCookie>())
+                complete(cookies.orEmpty().filterIsInstance<NSHTTPCookie>())
             }
         }
 
     private suspend fun deleteNative(cookie: NSHTTPCookie): Unit =
-        suspendCancellableCoroutine { continuation ->
+        awaitStoreCallback { complete ->
             store.deleteCookie(cookie) {
-                if (continuation.isActive) continuation.resume(Unit)
+                complete(Unit)
             }
         }
+
+    private suspend fun <T> awaitStoreCallback(
+        block: (complete: (T) -> Unit) -> Unit,
+    ): T = suspendCancellableCoroutine { continuation ->
+        if (isClosed()) {
+            if (continuation.isActive) {
+                continuation.resumeWithException(IllegalStateException("WebViewController is closed"))
+            }
+            return@suspendCancellableCoroutine
+        }
+        val completed = AtomicBoolean(false)
+        var unregister: () -> Unit = {}
+        val finishError: (Throwable) -> Unit = { error ->
+            if (completed.compareAndSet(false, true)) {
+                unregister()
+                if (continuation.isActive) continuation.resumeWithException(error)
+            }
+        }
+        unregister = registerAbort {
+            finishError(IllegalStateException("WebViewController is closed"))
+        }
+        continuation.invokeOnCancellation {
+            completed.store(true)
+            unregister()
+        }
+        if (isClosed()) {
+            finishError(IllegalStateException("WebViewController is closed"))
+            return@suspendCancellableCoroutine
+        }
+        block { value ->
+            if (completed.compareAndSet(false, true)) {
+                unregister()
+                if (continuation.isActive) continuation.resume(value)
+            }
+        }
+    }
 }
 
 private fun NSHTTPCookie.toWebViewCookie(): WebViewCookie =
@@ -90,7 +132,7 @@ private fun NSHTTPCookie.matches(url: NSURL): Boolean {
 }
 
 private fun WebViewCookie.toNativeCookie(url: NSURL): NSHTTPCookie {
-    val properties = mutableMapOf<Any?, Any?>(
+    val properties: MutableMap<Any?, Any?> = mutableMapOf(
         NSHTTPCookieName to name,
         NSHTTPCookieValue to value,
         NSHTTPCookieDomain to (domain ?: url.host ?: error("Cookie URL has no host")),

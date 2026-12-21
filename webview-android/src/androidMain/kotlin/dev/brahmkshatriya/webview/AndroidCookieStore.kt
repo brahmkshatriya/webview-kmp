@@ -7,11 +7,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 
 internal class AndroidCookieStore(
     private val managerProvider: () -> CookieManager? = { CookieManager.getInstance() },
+    private val isClosed: () -> Boolean = { false },
+    private val registerAbort: (() -> Unit) -> () -> Unit = { {} },
 ) : WebViewCookieStore {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -45,29 +49,81 @@ internal class AndroidCookieStore(
             cookie.copy(value = "", expiresAtMillis = 0L).toSetCookieValue(maxAgeSeconds = 0),
         )
 
-    override suspend fun clear(): Unit = suspendCancellableCoroutine { continuation ->
-        runOnMain {
-            val manager = manager()
-            manager.removeAllCookies {
-                manager.flush()
-                if (continuation.isActive) continuation.resume(Unit)
-            }
+    override suspend fun clear(): Unit = awaitMainCallback { complete, fail ->
+        val manager = manager()
+        manager.removeAllCookies {
+            flushAndComplete(manager, complete, fail)
         }
     }
 
-    private suspend fun setRaw(url: String, value: String): Unit = suspendCancellableCoroutine { continuation ->
-        runOnMain {
-            val manager = manager()
-            manager.setCookie(url, value) {
-                manager.flush()
-                if (continuation.isActive) continuation.resume(Unit)
-            }
+    private suspend fun setRaw(url: String, value: String): Unit = awaitMainCallback { complete, fail ->
+        val manager = manager()
+        manager.setCookie(url, value) {
+            flushAndComplete(manager, complete, fail)
         }
     }
 
-    private suspend fun <T> onMain(block: () -> T): T = suspendCancellableCoroutine { continuation ->
+    private fun flushAndComplete(
+        manager: CookieManager,
+        complete: (Unit) -> Unit,
+        fail: (Throwable) -> Unit,
+    ) {
+        try {
+            manager.flush()
+            complete(Unit)
+        } catch (t: Throwable) {
+            fail(t)
+        }
+    }
+
+    private suspend fun <T> onMain(block: () -> T): T = awaitMainCallback { complete, _ ->
+        complete(block())
+    }
+
+    private suspend fun <T> awaitMainCallback(
+        block: (complete: (T) -> Unit, fail: (Throwable) -> Unit) -> Unit,
+    ): T = suspendCancellableCoroutine { continuation ->
+        if (isClosed()) {
+            if (continuation.isActive) {
+                continuation.resumeWithException(IllegalStateException("WebViewController is closed"))
+            }
+            return@suspendCancellableCoroutine
+        }
+        val completed = AtomicBoolean(false)
+        var unregister: () -> Unit = {}
+        val finishSuccess: (T) -> Unit = { value ->
+            if (completed.compareAndSet(false, true)) {
+                unregister()
+                if (continuation.isActive) continuation.resume(value)
+            }
+        }
+        val finishError: (Throwable) -> Unit = { error ->
+            if (completed.compareAndSet(false, true)) {
+                unregister()
+                if (continuation.isActive) continuation.resumeWithException(error)
+            }
+        }
+        unregister = registerAbort {
+            finishError(IllegalStateException("WebViewController is closed"))
+        }
+        continuation.invokeOnCancellation {
+            completed.set(true)
+            unregister()
+        }
+        if (isClosed()) {
+            finishError(IllegalStateException("WebViewController is closed"))
+            return@suspendCancellableCoroutine
+        }
         runOnMain {
-            if (continuation.isActive) continuation.resume(block())
+            if (isClosed()) {
+                finishError(IllegalStateException("WebViewController is closed"))
+                return@runOnMain
+            }
+            try {
+                block(finishSuccess, finishError)
+            } catch (t: Throwable) {
+                finishError(t)
+            }
         }
     }
 

@@ -286,6 +286,7 @@ When a feature is mandatory, list it in `requiredCapabilities`. The library will
 | macOS | WKWebView |
 | Windows | Microsoft Edge WebView2 |
 | Linux | WPE WebKit by default; Chromium/Firefox are optional |
+| JVM (Desktop) | System engine via JNA (WPE WebKit on Linux, WebView2 on Windows, WKWebView on macOS) |
 | Web (WasmJS) | iframe |
 
 ### Linux
@@ -369,6 +370,7 @@ If you are building your own UI integration, use `webview-core` plus the platfor
 webview-core
 webview-android
 webview-ios
+webview-jvm
 webview-web
 webview-linux
 webview-macos

@@ -1,5 +1,5 @@
 @file:Suppress("OPT_IN_USAGE", "OPT_IN_USAGE_ERROR")
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 
 package dev.brahmkshatriya.webview
 
@@ -8,16 +8,21 @@ import androidx.compose.ui.Modifier
 import dev.brahmkshatriya.wayland.appview.WaylandAppView as EmbeddedWaylandAppView
 import dev.brahmkshatriya.wayland.appview.WaylandAppViewController
 import dev.brahmkshatriya.wayland.appview.WaylandAppViewStatus
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.toKString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
 import platform.posix.X_OK
@@ -107,6 +112,12 @@ public object ChromiumWebViewBackend : WebViewBackendProvider {
                 }
             },
         )
+
+    override suspend fun deleteProfile(profile: WebViewProfile) {
+        if (profile is WebViewProfile.Persistent) {
+            system("rm -rf -- ${shellQuote(profileDirectory(LinuxBrowserFamily.Chromium, profile))}")
+        }
+    }
 }
 
 /** A host-installed Firefox-family browser embedded through Wayland AppView. */
@@ -143,6 +154,12 @@ public object FirefoxWebViewBackend : WebViewBackendProvider {
                 }
             },
         )
+
+    override suspend fun deleteProfile(profile: WebViewProfile) {
+        if (profile is WebViewProfile.Persistent) {
+            system("rm -rf -- ${shellQuote(profileDirectory(LinuxBrowserFamily.Firefox, profile))}")
+        }
+    }
 }
 
 internal class BrowserAppViewController(
@@ -157,8 +174,20 @@ internal class BrowserAppViewController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val sessionReady = CompletableDeferred<BrowserPageSession>()
     private val mutableStates = MutableStateFlow(WebViewState())
-    private var pageSession: BrowserPageSession? = null
-    private var closed: Boolean = false
+    private val pageSessionRef = AtomicReference<BrowserPageSession?>(null)
+    private val closed = AtomicBoolean(false)
+    private val commandChannel = Channel<BrowserCommand>(Channel.UNLIMITED)
+
+    private sealed interface BrowserCommand {
+        class PageOperation(
+            val operation: suspend BrowserPageSession.() -> Unit,
+        ) : BrowserCommand
+
+        class EvaluateJavaScript(
+            val script: String,
+            val callback: (JavaScriptResult) -> Unit,
+        ) : BrowserCommand
+    }
 
     override val capabilities: WebViewCapabilities =
         when (browser.family) {
@@ -194,48 +223,92 @@ internal class BrowserAppViewController(
             "Could not create browser profile directory $profileDirectory"
         }
         configureProfile()
-        val initialUrl = config.initialUrl ?: "about:blank"
+        val initialUrl = config.initialUrl ?: INITIAL_BROWSER_URL
         val initialHeaders =
             if (config.initialUrl != null) config.initialHeaders.toMap() else emptyMap()
         mutableStates.value = WebViewState(url = initialUrl, isLoading = true)
-        if (!appView.launch(browserCommand("about:blank"))) {
+        startCommandActor()
+        if (!appView.launch(browserCommand())) {
             val failure = IllegalStateException(appView.error ?: "Failed to launch ${browser.executable}")
             mutableStates.value = mutableStates.value.copy(isLoading = false, error = failure.message)
             sessionReady.completeExceptionally(failure)
         } else {
-            scope.launch {
-                try {
-                    val session =
-                        when (browser.family) {
-                            LinuxBrowserFamily.Chromium ->
-                                connectChromiumPageSession(remoteDebuggingPort, "about:blank")
-                            LinuxBrowserFamily.Firefox ->
-                                connectFirefoxPageSession(remoteDebuggingPort, "about:blank")
-                        }
-                    session.installUserScripts(config.userScripts)
-                    session.initialize(initialUrl, initialHeaders)
-                    pageSession = session
-                    sessionReady.complete(session)
-                    refreshFromSession(session)
-                    while (isActive) {
-                        delay(100.milliseconds)
-                        runCatching { refreshFromSession(session) }
-                    }
-                } catch (failure: Throwable) {
-                    if (!sessionReady.isCompleted) sessionReady.completeExceptionally(failure)
-                    if (!closed) {
-                        mutableStates.value =
-                            mutableStates.value.copy(
-                                isLoading = false,
-                                error = failure.message ?: "Browser page controller failed",
-                            )
-                    }
-                }
+            scope.launch { connectAndMonitorSession(initialUrl, initialHeaders) }
+        }
+    }
+
+    private suspend fun connectAndMonitorSession(
+        initialUrl: String,
+        initialHeaders: Map<String, String>,
+    ) {
+        try {
+            val session = connectBrowserSession()
+            if (closed.load()) {
+                runCatching { session.close() }
+                return
+            }
+            initializeSession(session, initialUrl, initialHeaders)
+            if (closed.load() || !pageSessionRef.compareAndSet(null, session)) {
+                runCatching { session.close() }
+                return
+            }
+            if (closed.load()) {
+                pageSessionRef.exchange(null)?.let { runCatching { it.close() } }
+                return
+            }
+            sessionReady.complete(session)
+            pollSessionState(session)
+        } catch (e: CancellationException) {
+            if (!sessionReady.isCompleted) sessionReady.cancel(e)
+            throw e
+        } catch (failure: Throwable) {
+            if (!sessionReady.isCompleted) sessionReady.completeExceptionally(failure)
+            if (!closed.load()) {
+                mutableStates.value =
+                    mutableStates.value.copy(
+                        isLoading = false,
+                        error = failure.message ?: "Browser page controller failed",
+                    )
             }
         }
     }
 
-    override fun loadUrl(url: String, headers: Map<String, String>): Unit {
+    private suspend fun connectBrowserSession(): BrowserPageSession =
+        when (browser.family) {
+            LinuxBrowserFamily.Chromium ->
+                connectChromiumPageSession(remoteDebuggingPort, INITIAL_BROWSER_URL)
+            LinuxBrowserFamily.Firefox ->
+                connectFirefoxPageSession(remoteDebuggingPort, INITIAL_BROWSER_URL)
+        }
+
+    private suspend fun initializeSession(
+        session: BrowserPageSession,
+        initialUrl: String,
+        initialHeaders: Map<String, String>,
+    ) {
+        try {
+            session.installUserScripts(config.userScripts)
+            session.initialize(initialUrl, initialHeaders)
+        } catch (failure: Throwable) {
+            runCatching { session.close() }
+            throw failure
+        }
+    }
+
+    private suspend fun pollSessionState(session: BrowserPageSession) {
+        refreshFromSession(session)
+        while (!closed.load()) {
+            delay(100.milliseconds)
+            try {
+                refreshFromSession(session)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    override fun loadUrl(url: String, headers: Map<String, String>) {
         checkOpen()
         require(url.isNotBlank()) { "URL must not be blank" }
         validateWebViewRequestHeaders(headers)
@@ -244,7 +317,7 @@ internal class BrowserAppViewController(
         submit { navigate(url, headerCopy) }
     }
 
-    override fun loadHtml(html: String, baseUrl: String?): Unit {
+    override fun loadHtml(html: String, baseUrl: String?) {
         checkOpen()
         val page = "$profileDirectory/webview-kmp-page.html"
         val base = baseUrl?.let { "<base href=\"${escapeHtmlAttribute(it)}\">" }.orEmpty()
@@ -252,24 +325,24 @@ internal class BrowserAppViewController(
         loadUrl("file://$page")
     }
 
-    override fun reload(): Unit {
+    override fun reload() {
         checkOpen()
         mutableStates.value = mutableStates.value.copy(isLoading = true, progress = 0f, error = null)
         submit { reload() }
     }
 
-    override fun stopLoading(): Unit {
+    override fun stopLoading() {
         checkOpen()
         submit { stopLoading() }
     }
 
-    override fun goBack(): Unit {
+    override fun goBack() {
         checkOpen()
         mutableStates.value = mutableStates.value.copy(isLoading = true, progress = 0f, error = null)
         submit { goBack() }
     }
 
-    override fun goForward(): Unit {
+    override fun goForward() {
         checkOpen()
         mutableStates.value = mutableStates.value.copy(isLoading = true, progress = 0f, error = null)
         submit { goForward() }
@@ -278,33 +351,29 @@ internal class BrowserAppViewController(
     override fun evaluateJavaScript(
         script: String,
         callback: (JavaScriptResult) -> Unit,
-    ): Unit {
+    ) {
         checkOpen()
-        scope.launch {
-            val result =
-                try {
-                    sessionReady.await().evaluateJavaScript(script)
-                } catch (failure: Throwable) {
-                    JavaScriptResult.Error(failure.message ?: "JavaScript evaluation failed")
-                }
-            callback(result)
+        val result = commandChannel.trySend(BrowserCommand.EvaluateJavaScript(script, callback))
+        if (result.isFailure) {
+            callback(JavaScriptResult.Error("WebViewController is closed"))
         }
     }
 
-    override fun close(): Unit {
-        if (closed) return
-        closed = true
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        commandChannel.close()
+        drainPendingCommands()
+        sessionReady.completeExceptionally(IllegalStateException("WebViewController is closed"))
         scope.cancel()
-        pageSession?.close()
-        pageSession = null
+        pageSessionRef.exchange(null)?.let { runCatching { it.close() } }
         appView.close()
         if (deleteProfileOnClose) system("rm -rf -- ${shellQuote(profileDirectory)}")
     }
 
-    internal fun updateStatus(status: WaylandAppViewStatus): Unit {
-        if (closed) return
+    internal fun updateStatus(status: WaylandAppViewStatus) {
+        if (closed.load()) return
         val previous = mutableStates.value
-        val next = if (pageSession == null) {
+        val next = if (pageSessionRef.load() == null) {
             previous.copy(
                 title = status.title.takeIf(String::isNotBlank) ?: previous.title,
                 isLoading = !status.isMapped && status.processId != null,
@@ -317,22 +386,69 @@ internal class BrowserAppViewController(
         if (next != previous) mutableStates.value = next
     }
 
-    private fun submit(operation: suspend BrowserPageSession.() -> Unit) {
+    private fun startCommandActor() {
         scope.launch {
-            try {
-                val session = sessionReady.await()
-                session.operation()
-                refreshFromSession(session)
-            } catch (failure: Throwable) {
-                if (!closed) {
-                    mutableStates.value =
-                        mutableStates.value.copy(
-                            isLoading = false,
-                            error = failure.message ?: "Browser page command failed",
-                        )
+            for (command in commandChannel) {
+                when (command) {
+                    is BrowserCommand.PageOperation -> handlePageOperation(command)
+                    is BrowserCommand.EvaluateJavaScript -> handleEvaluateJavaScript(command)
                 }
             }
         }
+    }
+
+    private suspend fun handlePageOperation(command: BrowserCommand.PageOperation) {
+        try {
+            if (closed.load()) return
+            val session = sessionReady.await()
+            if (closed.load()) return
+            command.operation(session)
+            refreshFromSession(session)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (failure: Throwable) {
+            if (!closed.load()) {
+                mutableStates.value =
+                    mutableStates.value.copy(
+                        isLoading = false,
+                        error = failure.message ?: "Browser page command failed",
+                    )
+            }
+        }
+    }
+
+    private suspend fun handleEvaluateJavaScript(command: BrowserCommand.EvaluateJavaScript) {
+        val result =
+            try {
+                if (closed.load()) {
+                    JavaScriptResult.Error("WebViewController is closed")
+                } else {
+                    sessionReady.await().evaluateJavaScript(command.script)
+                }
+            } catch (e: CancellationException) {
+                command.callback(JavaScriptResult.Error("WebViewController is closed"))
+                throw e
+            } catch (failure: Throwable) {
+                if (closed.load()) {
+                    JavaScriptResult.Error("WebViewController is closed")
+                } else {
+                    JavaScriptResult.Error(failure.message ?: "JavaScript evaluation failed")
+                }
+            }
+        command.callback(result)
+    }
+
+    private fun drainPendingCommands() {
+        while (true) {
+            val command = commandChannel.tryReceive().getOrNull() ?: break
+            if (command is BrowserCommand.EvaluateJavaScript) {
+                command.callback(JavaScriptResult.Error("WebViewController is closed"))
+            }
+        }
+    }
+
+    private fun submit(operation: suspend BrowserPageSession.() -> Unit) {
+        commandChannel.trySend(BrowserCommand.PageOperation(operation))
     }
 
     private suspend fun refreshFromSession(session: BrowserPageSession) {
@@ -351,7 +467,7 @@ internal class BrowserAppViewController(
         if (next != previous) mutableStates.value = next
     }
 
-    private fun browserCommand(url: String): String =
+    private fun browserCommand(): String =
         when (browser.family) {
             LinuxBrowserFamily.Chromium ->
                 buildList {
@@ -376,7 +492,7 @@ internal class BrowserAppViewController(
                         UserAgent.Default -> Unit
                         is UserAgent.Custom -> add("--user-agent=${shellQuote(userAgent.value)}")
                     }
-                    add("--app=${shellQuote(url)}")
+                    add("--app=${shellQuote(INITIAL_BROWSER_URL)}")
                 }.joinToString(" ")
 
             LinuxBrowserFamily.Firefox ->
@@ -389,11 +505,11 @@ internal class BrowserAppViewController(
                     add(shellQuote(profileDirectory))
                     add("--remote-debugging-port")
                     add(remoteDebuggingPort.toString())
-                    add(shellQuote(url))
+                    add(shellQuote(INITIAL_BROWSER_URL))
                 }.joinToString(" ")
         }
 
-    private fun configureProfile(): Unit {
+    private fun configureProfile() {
         if (browser.family != LinuxBrowserFamily.Firefox) return
 
         val prefs =
@@ -431,7 +547,7 @@ internal class BrowserAppViewController(
         )
     }
 
-    private fun checkOpen(): Unit = check(!closed) { "WebViewController is closed" }
+    private fun checkOpen(): Unit = check(!closed.load()) { "WebViewController is closed" }
 }
 
 private fun browserAvailability(
@@ -501,7 +617,9 @@ private fun profileDirectory(
 
 private fun shellQuote(value: String): String = "'${value.replace("'", "'\\''")}'"
 
-private fun writeTextFile(path: String, value: String): Unit {
+private const val INITIAL_BROWSER_URL: String = "about:blank"
+
+private fun writeTextFile(path: String, value: String) {
     val file = checkNotNull(fopen(path, "wb")) { "Could not open $path for writing" }
     try {
         check(fputs(value, file) >= 0) { "Could not write $path" }
@@ -534,7 +652,7 @@ private fun escapeJavaScriptString(value: String): String =
 internal fun BrowserPlatformWebView(
     controller: BrowserAppViewController,
     modifier: Modifier,
-): Unit {
+) {
     EmbeddedWaylandAppView(
         controller = controller.embeddedController,
         modifier = modifier,

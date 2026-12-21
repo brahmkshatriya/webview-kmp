@@ -61,6 +61,24 @@ std::string hresult_text(const char *operation, HRESULT result) {
 }
 
 HMODULE load_webview2_loader() {
+    HMODULE self = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&load_webview2_loader),
+            &self
+        ) && self) {
+        wchar_t path[MAX_PATH]{};
+        const DWORD length = GetModuleFileNameW(self, path, MAX_PATH);
+        if (length > 0 && length < MAX_PATH) {
+            std::wstring sibling(path, length);
+            const size_t slash = sibling.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) {
+                sibling.resize(slash + 1);
+                sibling += L"WebView2Loader.dll";
+                if (HMODULE loaded = LoadLibraryW(sibling.c_str())) return loaded;
+            }
+        }
+    }
     return LoadLibraryW(L"WebView2Loader.dll");
 }
 
@@ -89,6 +107,7 @@ KTN_HANDLER_IID(ICoreWebView2DocumentTitleChangedEventHandler)
 KTN_HANDLER_IID(ICoreWebView2ExecuteScriptCompletedHandler)
 KTN_HANDLER_IID(ICoreWebView2CapturePreviewCompletedHandler)
 KTN_HANDLER_IID(ICoreWebView2GetCookiesCompletedHandler)
+KTN_HANDLER_IID(ICoreWebView2ClearBrowsingDataCompletedHandler)
 KTN_HANDLER_IID(ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler)
 KTN_HANDLER_IID(ICoreWebView2WebMessageReceivedEventHandler)
 
@@ -122,6 +141,37 @@ protected:
 private:
     std::atomic<ULONG> references_{1};
 };
+
+void delete_directory_recursive(const std::wstring &folder) {
+    if (folder.empty()) return;
+    WIN32_FIND_DATAW find_data{};
+    const std::wstring pattern = folder + L"\\*";
+    HANDLE find = FindFirstFileW(pattern.c_str(), &find_data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            const wchar_t *name = find_data.cFileName;
+            if (!std::wcscmp(name, L".") || !std::wcscmp(name, L"..")) continue;
+            const std::wstring child = folder + L"\\" + name;
+            if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                // WebView2 profile contents can be nested deeply. Defer recursive cleanup
+                // to the shell so read-only attributes and nested directories are handled.
+                SHFILEOPSTRUCTW operation{};
+                std::wstring source = child;
+                source.push_back(L'\0');
+                source.push_back(L'\0');
+                operation.wFunc = FO_DELETE;
+                operation.pFrom = source.c_str();
+                operation.fFlags = FOF_NO_UI;
+                SHFileOperationW(&operation);
+            } else {
+                SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(child.c_str());
+            }
+        } while (FindNextFileW(find, &find_data));
+        FindClose(find);
+    }
+    RemoveDirectoryW(folder.c_str());
+}
 
 struct State : std::enable_shared_from_this<State> {
     HWND host = nullptr;
@@ -252,33 +302,7 @@ struct State : std::enable_shared_from_this<State> {
         release_com(controller);
         release_com(environment);
         if (delete_user_data_on_close && !user_data_folder.empty()) {
-            WIN32_FIND_DATAW find_data{};
-            const std::wstring pattern = user_data_folder + L"\\*";
-            HANDLE find = FindFirstFileW(pattern.c_str(), &find_data);
-            if (find != INVALID_HANDLE_VALUE) {
-                do {
-                    const wchar_t *name = find_data.cFileName;
-                    if (!std::wcscmp(name, L".") || !std::wcscmp(name, L"..")) continue;
-                    const std::wstring child = user_data_folder + L"\\" + name;
-                    if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                        // WebView2 profile contents can be nested deeply. Defer recursive cleanup
-                        // to the shell so read-only attributes and nested directories are handled.
-                        SHFILEOPSTRUCTW operation{};
-                        std::wstring source = child;
-                        source.push_back(L'\0');
-                        source.push_back(L'\0');
-                        operation.wFunc = FO_DELETE;
-                        operation.pFrom = source.c_str();
-                        operation.fFlags = FOF_NO_UI;
-                        SHFileOperationW(&operation);
-                    } else {
-                        SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
-                        DeleteFileW(child.c_str());
-                    }
-                } while (FindNextFileW(find, &find_data));
-                FindClose(find);
-            }
-            RemoveDirectoryW(user_data_folder.c_str());
+            delete_directory_recursive(user_data_folder);
         }
         if (host) {
             DestroyWindow(host);
@@ -476,6 +500,29 @@ private:
         user_data_ = nullptr;
     }
 
+    KtnWebView2CookieCallback callback_;
+    void *user_data_;
+};
+
+class ClearBrowsingDataHandler final : public ComHandlerBase<ICoreWebView2ClearBrowsingDataCompletedHandler> {
+public:
+    ClearBrowsingDataHandler(KtnWebView2CookieCallback callback, void *user_data)
+        : callback_(callback), user_data_(user_data) {}
+
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT error_code) override {
+        if (!callback_) return S_OK;
+        if (FAILED(error_code)) {
+            const std::string error = hresult_text("ClearBrowsingDataAll", error_code);
+            callback_(user_data_, 0, error.c_str());
+        } else {
+            callback_(user_data_, 1, nullptr);
+        }
+        callback_ = nullptr;
+        user_data_ = nullptr;
+        return S_OK;
+    }
+
+private:
     KtnWebView2CookieCallback callback_;
     void *user_data_;
 };
@@ -897,6 +944,40 @@ void fail_operation(const std::shared_ptr<State> &state, const char *name, HRESU
     if (state && FAILED(result)) state->set_error(hresult_text(name, result));
 }
 
+std::wstring default_user_data_folder_path() {
+    wchar_t local_app_data[MAX_PATH]{};
+    const DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, MAX_PATH);
+    if (size == 0 || size >= MAX_PATH) return L"WebViewKmpWebView2";
+    return std::wstring(local_app_data) + L"\\WebViewKmp\\WebView2";
+}
+
+std::wstring ephemeral_parent_folder_path() {
+    wchar_t base[MAX_PATH]{};
+    const DWORD size = GetTempPathW(MAX_PATH, base);
+    std::wstring parent = size > 0 && size < MAX_PATH ? std::wstring(base) : L".";
+    if (!parent.empty() && parent.back() != L'\\') parent += L'\\';
+    return parent + L"WebViewKmp";
+}
+
+std::wstring persistent_profile_folder_path(const char *profile_name) {
+    wchar_t base[MAX_PATH]{};
+    const DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    std::wstring parent = size > 0 && size < MAX_PATH ? std::wstring(base) : L".";
+    parent += L"\\WebViewKmp\\Profiles";
+
+    std::wstring name = utf8_to_wide(profile_name);
+    if (name.empty()) name = L"default";
+    for (wchar_t &character : name) {
+        const bool valid =
+            (character >= L'a' && character <= L'z') ||
+            (character >= L'A' && character <= L'Z') ||
+            (character >= L'0' && character <= L'9') ||
+            character == L'.' || character == L'_' || character == L'-';
+        if (!valid) character = L'_';
+    }
+    return parent + L"\\" + name;
+}
+
 std::wstring user_data_folder() {
     wchar_t local_app_data[MAX_PATH]{};
     const DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, MAX_PATH);
@@ -917,12 +998,8 @@ std::wstring profile_user_data_folder(
     if (delete_on_close) *delete_on_close = false;
     if (profile_mode == 0) return user_data_folder();
 
-    wchar_t base[MAX_PATH]{};
     if (profile_mode == 1) {
-        const DWORD size = GetTempPathW(MAX_PATH, base);
-        std::wstring parent = size > 0 && size < MAX_PATH ? std::wstring(base) : L".";
-        if (!parent.empty() && parent.back() != L'\\') parent += L'\\';
-        parent += L"WebViewKmp";
+        const std::wstring parent = ephemeral_parent_folder_path();
         CreateDirectoryW(parent.c_str(), nullptr);
         static std::atomic<unsigned long> serial{0};
         const std::wstring folder =
@@ -933,6 +1010,7 @@ std::wstring profile_user_data_folder(
         return folder;
     }
 
+    wchar_t base[MAX_PATH]{};
     const DWORD size = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     std::wstring parent = size > 0 && size < MAX_PATH ? std::wstring(base) : L".";
     parent += L"\\WebViewKmp";
@@ -940,17 +1018,7 @@ std::wstring profile_user_data_folder(
     parent += L"\\Profiles";
     CreateDirectoryW(parent.c_str(), nullptr);
 
-    std::wstring name = utf8_to_wide(profile_name);
-    if (name.empty()) name = L"default";
-    for (wchar_t &character : name) {
-        const bool valid =
-            (character >= L'a' && character <= L'z') ||
-            (character >= L'A' && character <= L'Z') ||
-            (character >= L'0' && character <= L'9') ||
-            character == L'.' || character == L'_' || character == L'-';
-        if (!valid) character = L'_';
-    }
-    const std::wstring folder = parent + L"\\" + name;
+    const std::wstring folder = persistent_profile_folder_path(profile_name);
     CreateDirectoryW(folder.c_str(), nullptr);
     return folder;
 }
@@ -975,7 +1043,10 @@ HRESULT cookie_manager_of(
     *manager = nullptr;
     if (!state || !state->webview || state->closed) return E_FAIL;
     ICoreWebView2_2 *webview2 = nullptr;
-    HRESULT result = state->webview->QueryInterface(IID_PPV_ARGS(&webview2));
+    HRESULT result = state->webview->QueryInterface(
+        IID_ICoreWebView2_2,
+        reinterpret_cast<void **>(&webview2)
+    );
     if (SUCCEEDED(result) && webview2) {
         result = webview2->get_CookieManager(manager);
         webview2->Release();
@@ -1017,6 +1088,14 @@ extern "C" int ktn_webview2_runtime_available(void) {
 extern "C" const char *ktn_webview2_runtime_status(void) {
     if (runtime_status.empty()) ktn_webview2_runtime_available();
     return runtime_status.c_str();
+}
+
+extern "C" void ktn_webview2_pump_events(void) {
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
 }
 
 extern "C" KtnWebView2 *ktn_webview2_create(
@@ -1625,4 +1704,85 @@ extern "C" void ktn_webview2_clear_cookies(
     } else {
         callback(user_data, 1, nullptr);
     }
+}
+
+extern "C" void ktn_webview2_clear_browsing_data(
+    KtnWebView2 *view,
+    KtnWebView2CookieCallback callback,
+    void *user_data
+) {
+    if (!callback) return;
+    const auto state = state_of(view);
+    if (!state || !state->webview || state->closed) {
+        const std::string error = hresult_text("ClearBrowsingData", E_FAIL);
+        callback(user_data, 0, error.c_str());
+        return;
+    }
+
+    ICoreWebView2_13 *webview13 = nullptr;
+    HRESULT result = state->webview->QueryInterface(
+        IID_ICoreWebView2_13,
+        reinterpret_cast<void **>(&webview13)
+    );
+    if (FAILED(result) || !webview13) {
+        ktn_webview2_clear_cookies(view, callback, user_data);
+        return;
+    }
+
+    ICoreWebView2Profile *profile = nullptr;
+    result = webview13->get_Profile(&profile);
+    webview13->Release();
+    if (FAILED(result) || !profile) {
+        if (profile) profile->Release();
+        ktn_webview2_clear_cookies(view, callback, user_data);
+        return;
+    }
+
+    ICoreWebView2Profile2 *profile2 = nullptr;
+    result = profile->QueryInterface(
+        IID_ICoreWebView2Profile2,
+        reinterpret_cast<void **>(&profile2)
+    );
+    profile->Release();
+    if (FAILED(result) || !profile2) {
+        if (profile2) profile2->Release();
+        ktn_webview2_clear_cookies(view, callback, user_data);
+        return;
+    }
+
+    auto *handler = new ClearBrowsingDataHandler(callback, user_data);
+    result = profile2->ClearBrowsingDataAll(handler);
+    handler->Release();
+    profile2->Release();
+    if (FAILED(result)) {
+        const std::string error = hresult_text("ClearBrowsingDataAll", result);
+        callback(user_data, 0, error.c_str());
+    }
+}
+
+extern "C" void ktn_webview2_delete_profile(
+    int profile_mode,
+    const char *profile_name
+) {
+    if (profile_mode == 0) {
+        delete_directory_recursive(default_user_data_folder_path());
+        return;
+    }
+    if (profile_mode == 1) {
+        const std::wstring parent = ephemeral_parent_folder_path();
+        WIN32_FIND_DATAW find_data{};
+        const std::wstring pattern = parent + L"\\Ephemeral-*";
+        HANDLE find = FindFirstFileW(pattern.c_str(), &find_data);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                const wchar_t *name = find_data.cFileName;
+                if (!std::wcscmp(name, L".") || !std::wcscmp(name, L"..")) continue;
+                delete_directory_recursive(parent + L"\\" + name);
+            } while (FindNextFileW(find, &find_data));
+            FindClose(find);
+        }
+        return;
+    }
+    delete_directory_recursive(persistent_profile_folder_path(profile_name));
 }

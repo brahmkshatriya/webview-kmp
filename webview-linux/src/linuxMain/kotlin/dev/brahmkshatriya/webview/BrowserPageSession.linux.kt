@@ -4,9 +4,12 @@
 package dev.brahmkshatriya.webview
 
 import kotlinx.cinterop.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -123,7 +126,7 @@ internal suspend fun connectChromiumPageSession(
     var lastFailure: Throwable? = null
     repeat(160) {
         try {
-            val targets = browserJson.parseToJsonElement(httpGet(port, "/json/list")).jsonArray
+            val targets = browserJson.parseToJsonElement(fetchChromiumTargetList(port)).jsonArray
             val pages =
                 targets
                     .asSequence()
@@ -138,10 +141,17 @@ internal suspend fun connectChromiumPageSession(
                 val path = webSocketUrl.substringAfter("127.0.0.1:$port", missingDelimiterValue = "")
                 check(path.startsWith('/')) { "Unexpected Chrome debugger WebSocket URL: $webSocketUrl" }
                 val rpc = WebSocketRpc.connect(port, path)
-                rpc.call("Page.enable")
-                rpc.call("Runtime.enable")
-                return ChromiumPageSession(rpc)
+                try {
+                    rpc.call("Page.enable")
+                    rpc.call("Runtime.enable")
+                    return ChromiumPageSession(rpc)
+                } catch (failure: Throwable) {
+                    runCatching { rpc.close() }
+                    throw failure
+                }
             }
+        } catch (failure: CancellationException) {
+            throw failure
         } catch (failure: Throwable) {
             lastFailure = failure
         }
@@ -158,37 +168,44 @@ internal suspend fun connectFirefoxPageSession(
     repeat(160) {
         try {
             val rpc = WebSocketRpc.connect(port, "/session")
-            rpc.call(
-                "session.new",
-                buildJsonObject {
-                    put("capabilities", buildJsonObject { put("alwaysMatch", buildJsonObject {}) })
-                },
-            )
-            val tree = rpc.call("browsingContext.getTree")
-            val contexts =
-                tree["result"]
-                    ?.jsonObject
-                    ?.get("contexts")
-                    ?.jsonArray
-                    ?.map(JsonElement::jsonObject)
-                    .orEmpty()
-            val selected =
-                contexts.firstOrNull { it["url"]?.jsonPrimitive?.contentOrNull == expectedUrl }
-                    ?: contexts.firstOrNull { it["url"]?.jsonPrimitive?.contentOrNull != "about:blank" }
-                    ?: contexts.firstOrNull()
-            val context = selected
-                    ?.get("context")
-                    ?.jsonPrimitive
-                    ?.contentOrNull
-                    ?: error("Firefox BiDi did not expose a top-level browsing context")
-            rpc.call(
-                "session.subscribe",
-                buildJsonObject {
-                    put("events", JsonArray(listOf(JsonPrimitive("network.beforeRequestSent"))))
-                    put("contexts", JsonArray(listOf(JsonPrimitive(context))))
-                },
-            )
-            return FirefoxPageSession(rpc, context)
+            try {
+                rpc.call(
+                    "session.new",
+                    buildJsonObject {
+                        put("capabilities", buildJsonObject { put("alwaysMatch", buildJsonObject {}) })
+                    },
+                )
+                val tree = rpc.call("browsingContext.getTree")
+                val contexts =
+                    tree["result"]
+                        ?.jsonObject
+                        ?.get("contexts")
+                        ?.jsonArray
+                        ?.map(JsonElement::jsonObject)
+                        .orEmpty()
+                val selected =
+                    contexts.firstOrNull { it["url"]?.jsonPrimitive?.contentOrNull == expectedUrl }
+                        ?: contexts.firstOrNull { it["url"]?.jsonPrimitive?.contentOrNull != "about:blank" }
+                        ?: contexts.firstOrNull()
+                val context = selected
+                        ?.get("context")
+                        ?.jsonPrimitive
+                        ?.contentOrNull
+                        ?: error("Firefox BiDi did not expose a top-level browsing context")
+                rpc.call(
+                    "session.subscribe",
+                    buildJsonObject {
+                        put("events", JsonArray(listOf(JsonPrimitive("network.beforeRequestSent"))))
+                        put("contexts", JsonArray(listOf(JsonPrimitive(context))))
+                    },
+                )
+                return FirefoxPageSession(rpc, context)
+            } catch (failure: Throwable) {
+                runCatching { rpc.close() }
+                throw failure
+            }
+        } catch (failure: CancellationException) {
+            throw failure
         } catch (failure: Throwable) {
             lastFailure = failure
         }
@@ -200,65 +217,71 @@ internal suspend fun connectFirefoxPageSession(
 private class ChromiumPageSession(
     private val rpc: WebSocketRpc,
 ) : BrowserPageSession {
-    override suspend fun navigate(url: String, headers: Map<String, String>): Unit {
+    override suspend fun navigate(url: String, headers: Map<String, String>) {
         if (headers.isEmpty()) {
             rpc.call("Page.navigate", buildJsonObject { put("url", url) })
             return
         }
 
         validateWebViewRequestHeaders(headers)
-        rpc.call(
-            "Fetch.enable",
-            buildJsonObject {
-                put(
-                    "patterns",
-                    JsonArray(
-                        listOf(
-                            buildJsonObject {
-                                put("urlPattern", url)
-                                put("resourceType", "Document")
-                                put("requestStage", "Request")
-                            },
-                        ),
-                    ),
-                )
-            },
-        )
+        rpc.call("Fetch.enable", buildFetchEnableParams(url))
         try {
             rpc.call(
                 "Page.navigate",
                 buildJsonObject { put("url", url) },
             ) { event, responder ->
-                if (event["method"]?.jsonPrimitive?.contentOrNull != "Fetch.requestPaused") return@call
-                val params = event["params"]?.jsonObject ?: return@call
-                val request = params["request"]?.jsonObject ?: return@call
-                val requestId = params["requestId"]?.jsonPrimitive?.contentOrNull ?: return@call
-                if (request["url"]?.jsonPrimitive?.contentOrNull != url) {
-                    responder.send(
-                        "Fetch.continueRequest",
-                        buildJsonObject { put("requestId", requestId) },
-                    )
-                    return@call
-                }
-                val merged = mergeChromiumHeaders(request["headers"]?.jsonObject, headers)
-                responder.send(
-                    "Fetch.continueRequest",
-                    buildJsonObject {
-                        put("requestId", requestId)
-                        put("headers", merged)
-                    },
-                )
+                handlePausedRequest(event, responder, url, headers)
             }
         } finally {
-            runCatching { rpc.call("Fetch.disable") }
+            withContext(NonCancellable) {
+                try {
+                    rpc.call("Fetch.disable")
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
-    override suspend fun reload(): Unit {
+    private fun buildFetchEnableParams(url: String): JsonObject {
+        val pattern = buildJsonObject {
+            put("urlPattern", url)
+            put("resourceType", "Document")
+            put("requestStage", "Request")
+        }
+        return buildJsonObject {
+            put("patterns", JsonArray(listOf(pattern)))
+        }
+    }
+
+    private fun handlePausedRequest(
+        event: JsonObject,
+        responder: WebSocketRpc.EventResponder,
+        url: String,
+        headers: Map<String, String>,
+    ) {
+        if (event["method"]?.jsonPrimitive?.contentOrNull != "Fetch.requestPaused") return
+        val params = event["params"]?.jsonObject ?: return
+        val request = params["request"]?.jsonObject ?: return
+        val requestId = params["requestId"]?.jsonPrimitive?.contentOrNull ?: return
+        if (request["url"]?.jsonPrimitive?.contentOrNull != url) {
+            responder.send("Fetch.continueRequest", buildJsonObject { put("requestId", requestId) })
+            return
+        }
+        val merged = mergeChromiumHeaders(request["headers"]?.jsonObject, headers)
+        responder.send(
+            "Fetch.continueRequest",
+            buildJsonObject {
+                put("requestId", requestId)
+                put("headers", merged)
+            },
+        )
+    }
+
+    override suspend fun reload() {
         rpc.call("Page.reload")
     }
 
-    override suspend fun stopLoading(): Unit {
+    override suspend fun stopLoading() {
         rpc.call("Page.stopLoading")
     }
 
@@ -297,10 +320,7 @@ private class ChromiumPageSession(
     }
 
     override suspend fun snapshot(): BrowserPageSnapshot {
-        val payload =
-            evaluateString(
-                "JSON.stringify({url:location.href,title:document.title,readyState:document.readyState})",
-            )
+        val payload = evaluateSnapshotPayload()
         val state = browserJson.parseToJsonElement(payload).jsonObject
         val history = rpc.call("Page.getNavigationHistory")["result"]?.jsonObject
         val index = history?.get("currentIndex")?.jsonPrimitive?.intOrNull ?: 0
@@ -377,12 +397,15 @@ private class ChromiumPageSession(
         rpc.call("Page.navigateToHistoryEntry", buildJsonObject { put("entryId", entryId) })
     }
 
-    private suspend fun evaluateString(expression: String): String {
+    private suspend fun evaluateSnapshotPayload(): String {
         val response =
             rpc.call(
                 "Runtime.evaluate",
                 buildJsonObject {
-                    put("expression", expression)
+                    put(
+                        "expression",
+                        "JSON.stringify({url:location.href,title:document.title,readyState:document.readyState})",
+                    )
                     put("awaitPromise", true)
                     put("returnByValue", true)
                 },
@@ -416,82 +439,83 @@ private class FirefoxPageSession(
         maxHistoryIndex = 0
     }
 
-    override suspend fun navigate(url: String, headers: Map<String, String>): Unit {
+    override suspend fun navigate(url: String, headers: Map<String, String>) {
         if (headers.isEmpty()) {
-            rpc.call(
-                "browsingContext.navigate",
-                buildJsonObject {
-                    put("context", context)
-                    put("url", url)
-                    put("wait", "none")
-                },
-            )
+            rpc.call("browsingContext.navigate", buildNavigateParams(url))
         } else {
-            validateWebViewRequestHeaders(headers)
-            val intercept =
-                rpc.call(
-                    "network.addIntercept",
-                    buildJsonObject {
-                        put("phases", JsonArray(listOf(JsonPrimitive("beforeRequestSent"))))
-                        put("contexts", JsonArray(listOf(JsonPrimitive(context))))
-                        put(
-                            "urlPatterns",
-                            JsonArray(
-                                listOf(
-                                    buildJsonObject {
-                                        put("type", "string")
-                                        put("pattern", url)
-                                    },
-                                ),
-                            ),
-                        )
-                    },
-                )["result"]?.jsonObject?.get("intercept")?.jsonPrimitive?.contentOrNull
-                    ?: error("Firefox BiDi did not return an intercept id")
-            try {
-                rpc.call(
-                    "browsingContext.navigate",
-                    buildJsonObject {
-                        put("context", context)
-                        put("url", url)
-                        put("wait", "none")
-                    },
-                ) { event, responder ->
-                    if (event["method"]?.jsonPrimitive?.contentOrNull != "network.beforeRequestSent") return@call
-                    val params = event["params"]?.jsonObject ?: return@call
-                    if (params["isBlocked"]?.jsonPrimitive?.contentOrNull != "true") return@call
-                    val request = params["request"]?.jsonObject ?: return@call
-                    val requestId = request["request"]?.jsonPrimitive?.contentOrNull ?: return@call
-                    if (request["url"]?.jsonPrimitive?.contentOrNull != url) {
-                        responder.send(
-                            "network.continueRequest",
-                            buildJsonObject { put("request", requestId) },
-                        )
-                        return@call
-                    }
-                    val merged = mergeFirefoxHeaders(request["headers"]?.jsonArray, headers)
-                    responder.send(
-                        "network.continueRequest",
-                        buildJsonObject {
-                            put("request", requestId)
-                            put("headers", merged)
-                        },
-                    )
-                }
-            } finally {
-                runCatching {
-                    rpc.call(
-                        "network.removeIntercept",
-                        buildJsonObject { put("intercept", intercept) },
-                    )
-                }
-            }
+            navigateWithHeaders(url, headers)
         }
         historyIndex += 1
         maxHistoryIndex = historyIndex
     }
 
-    override suspend fun reload(): Unit {
+    private fun buildNavigateParams(url: String): JsonObject = buildJsonObject {
+        put("context", context)
+        put("url", url)
+        put("wait", "none")
+    }
+
+    private fun buildInterceptParams(url: String): JsonObject {
+        val pattern = buildJsonObject {
+            put("type", "string")
+            put("pattern", url)
+        }
+        return buildJsonObject {
+            put("phases", JsonArray(listOf(JsonPrimitive("beforeRequestSent"))))
+            put("contexts", JsonArray(listOf(JsonPrimitive(context))))
+            put("urlPatterns", JsonArray(listOf(pattern)))
+        }
+    }
+
+    private suspend fun navigateWithHeaders(url: String, headers: Map<String, String>) {
+        validateWebViewRequestHeaders(headers)
+        val intercept =
+            rpc.call("network.addIntercept", buildInterceptParams(url))["result"]
+                ?.jsonObject
+                ?.get("intercept")
+                ?.jsonPrimitive
+                ?.contentOrNull
+                ?: error("Firefox BiDi did not return an intercept id")
+        try {
+            rpc.call("browsingContext.navigate", buildNavigateParams(url)) { event, responder ->
+                handleBeforeRequestSent(event, responder, url, headers)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                try {
+                    rpc.call("network.removeIntercept", buildJsonObject { put("intercept", intercept) })
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun handleBeforeRequestSent(
+        event: JsonObject,
+        responder: WebSocketRpc.EventResponder,
+        url: String,
+        headers: Map<String, String>,
+    ) {
+        if (event["method"]?.jsonPrimitive?.contentOrNull != "network.beforeRequestSent") return
+        val params = event["params"]?.jsonObject ?: return
+        if (params["isBlocked"]?.jsonPrimitive?.contentOrNull != "true") return
+        val request = params["request"]?.jsonObject ?: return
+        val requestId = request["request"]?.jsonPrimitive?.contentOrNull ?: return
+        if (request["url"]?.jsonPrimitive?.contentOrNull != url) {
+            responder.send("network.continueRequest", buildJsonObject { put("request", requestId) })
+            return
+        }
+        val merged = mergeFirefoxHeaders(request["headers"]?.jsonArray, headers)
+        responder.send(
+            "network.continueRequest",
+            buildJsonObject {
+                put("request", requestId)
+                put("headers", merged)
+            },
+        )
+    }
+
+    override suspend fun reload() {
         rpc.call(
             "browsingContext.reload",
             buildJsonObject {
@@ -501,11 +525,11 @@ private class FirefoxPageSession(
         )
     }
 
-    override suspend fun stopLoading(): Unit {
+    override suspend fun stopLoading() {
         evaluateExpression("window.stop(); null")
     }
 
-    override suspend fun goBack(): Unit {
+    override suspend fun goBack() {
         if (historyIndex <= 0) return
         rpc.call(
             "browsingContext.traverseHistory",
@@ -517,7 +541,7 @@ private class FirefoxPageSession(
         historyIndex -= 1
     }
 
-    override suspend fun goForward(): Unit {
+    override suspend fun goForward() {
         if (historyIndex >= maxHistoryIndex) return
         rpc.call(
             "browsingContext.traverseHistory",
@@ -767,19 +791,19 @@ private fun mergeChromiumHeaders(
 ): JsonArray {
     val replacedNames = additions.keys.mapTo(mutableSetOf()) { it.lowercase() }
     val result = mutableListOf<JsonElement>()
-    existing.orEmpty().forEach { (name, value) ->
-        if (name.lowercase() !in replacedNames) {
+    existing.orEmpty().forEach { (key, value) ->
+        if (key.lowercase() !in replacedNames) {
             result +=
                 buildJsonObject {
-                    put("name", name)
+                    put("name", key)
                     put("value", value.jsonPrimitive.contentOrNull ?: value.toString())
                 }
         }
     }
-    additions.forEach { (name, value) ->
+    additions.forEach { (key, value) ->
         result +=
             buildJsonObject {
-                put("name", name)
+                put("name", key)
                 put("value", value)
             }
     }
@@ -796,10 +820,10 @@ private fun mergeFirefoxHeaders(
         val name = header.jsonObject["name"]?.jsonPrimitive?.contentOrNull
         if (name == null || name.lowercase() !in replacedNames) result += header
     }
-    additions.forEach { (name, value) ->
+    additions.forEach { (key, value) ->
         result +=
             buildJsonObject {
-                put("name", name)
+                put("name", key)
                 put(
                     "value",
                     buildJsonObject {
@@ -991,22 +1015,27 @@ private class SimpleWebSocket private constructor(
     companion object {
         fun connect(port: Int, path: String): SimpleWebSocket {
             val socket = BufferedTcpSocket(connectTcp(port))
-            socket.write(
-                buildString {
-                    append("GET $path HTTP/1.1\r\n")
-                    append("Host: 127.0.0.1:$port\r\n")
-                    append("Upgrade: WebSocket\r\n")
-                    append("Connection: Upgrade\r\n")
-                    append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
-                    append("Sec-WebSocket-Version: 13\r\n")
-                    append("\r\n")
-                }.encodeToByteArray(),
-            )
-            val header = socket.readUntil("\r\n\r\n".encodeToByteArray()).decodeToString()
-            check(header.startsWith("HTTP/1.1 101") || header.startsWith("HTTP/1.0 101")) {
-                "WebSocket upgrade failed: ${header.lineSequence().firstOrNull().orEmpty()}"
+            try {
+                socket.write(
+                    buildString {
+                        append("GET $path HTTP/1.1\r\n")
+                        append("Host: 127.0.0.1:$port\r\n")
+                        append("Upgrade: WebSocket\r\n")
+                        append("Connection: Upgrade\r\n")
+                        append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+                        append("Sec-WebSocket-Version: 13\r\n")
+                        append("\r\n")
+                    }.encodeToByteArray(),
+                )
+                val header = socket.readUntil("\r\n\r\n".encodeToByteArray()).decodeToString()
+                check(header.startsWith("HTTP/1.1 101") || header.startsWith("HTTP/1.0 101")) {
+                    "WebSocket upgrade failed: ${header.lineSequence().firstOrNull().orEmpty()}"
+                }
+                return SimpleWebSocket(socket)
+            } catch (failure: Throwable) {
+                runCatching { socket.close() }
+                throw failure
             }
-            return SimpleWebSocket(socket)
         }
     }
 }
@@ -1070,7 +1099,7 @@ private class BufferedTcpSocket(
         return result
     }
 
-    fun close(): Unit {
+    fun close() {
         close(descriptor)
     }
 
@@ -1117,12 +1146,12 @@ private fun connectTcp(port: Int): Int = memScoped {
     }
 }
 
-private fun httpGet(port: Int, path: String): String {
+private fun fetchChromiumTargetList(port: Int): String {
     val socket = BufferedTcpSocket(connectTcp(port))
     return try {
         socket.write(
             buildString {
-                append("GET $path HTTP/1.1\r\n")
+                append("GET /json/list HTTP/1.1\r\n")
                 append("Host: 127.0.0.1:$port\r\n")
                 append("Connection: close\r\n")
                 append("\r\n")

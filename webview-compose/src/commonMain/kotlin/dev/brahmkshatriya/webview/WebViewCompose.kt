@@ -18,7 +18,7 @@ public expect fun rememberWebViewController(
 public expect fun WebView(
     controller: WebViewController,
     modifier: Modifier = Modifier,
-): Unit
+)
 
 /**
  * Displays a WebView for [url] without requiring the caller to manage a controller explicitly.
@@ -32,7 +32,7 @@ public fun WebView(
     order: List<WebViewBackendId> = listOf(WebViewBackendId.System),
     requiredCapabilities: Set<WebViewCapability> = emptySet(),
     headers: Map<String, String> = config.initialHeaders,
-): Unit {
+) {
     val controller =
         rememberWebViewController(
             order = order,

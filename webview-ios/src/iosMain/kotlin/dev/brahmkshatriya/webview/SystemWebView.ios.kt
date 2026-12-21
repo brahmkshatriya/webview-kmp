@@ -1,24 +1,37 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(ExperimentalForeignApi::class, ExperimentalAtomicApi::class)
 
 package dev.brahmkshatriya.webview
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
+import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.ObjCSignatureOverride
 import kotlinx.cinterop.useContents
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import platform.CoreGraphics.CGRectMake
 import platform.Foundation.HTTPMethod
+import platform.Foundation.NSDate
 import platform.Foundation.NSError
 import platform.Foundation.NSMutableURLRequest
 import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSUUID
 import platform.Foundation.NSURL
 import platform.Foundation.allHTTPHeaderFields
+import platform.Foundation.distantPast
 import platform.Foundation.setValue
 import platform.UIKit.UIApplication
 import platform.WebKit.WKAudiovisualMediaTypeAll
@@ -64,6 +77,27 @@ public object SystemWebViewBackend : WebViewBackendProvider {
         }
         return SystemWebViewController(config)
     }
+
+    override suspend fun clearData(profile: WebViewProfile): Unit {
+        when (profile) {
+            WebViewProfile.Default -> clearAppleDataStore(WKWebsiteDataStore.defaultDataStore())
+            WebViewProfile.Ephemeral -> Unit
+            is WebViewProfile.Persistent -> {
+                if (supportsPersistentAppleProfiles()) {
+                    clearAppleDataStore(
+                        WKWebsiteDataStore.dataStoreForIdentifier(appleProfileIdentifier(profile.name)),
+                    )
+                }
+            }
+        }
+    }
+
+    override suspend fun deleteProfile(profile: WebViewProfile): Unit {
+        clearData(profile)
+        if (profile is WebViewProfile.Persistent && supportsPersistentAppleProfiles()) {
+            removeAppleDataStore(appleProfileIdentifier(profile.name))
+        }
+    }
 }
 
 public fun platformBackendProviders(): List<WebViewBackendProvider> = listOf(SystemWebViewBackend)
@@ -74,9 +108,17 @@ public class SystemWebViewController public constructor(
 ) : WebViewController {
     private val mutableStates = MutableStateFlow(WebViewState())
     private val mutableMessages = MutableSharedFlow<WebViewMessage>(extraBufferCapacity = 64)
-    private val pendingCommands = mutableListOf<(WKWebView) -> Unit>()
+    private val pendingCommands = AtomicReference<List<PendingCommand>>(emptyList())
+    private val pendingAborts = AtomicReference<Map<Long, () -> Unit>>(emptyMap())
+    private val requestSeq = AtomicLong(0L)
+    @Volatile
     private var nativeView: WKWebView? = null
-    private var closed: Boolean = false
+    private val closed = AtomicBoolean(false)
+
+    private class PendingCommand(
+        val execute: (WKWebView) -> Unit,
+        val abort: () -> Unit = {},
+    )
     private val navigationDelegate = NavigationDelegate(this)
     private val messageHandler = MessageHandler(this)
     private val websiteDataStore: WKWebsiteDataStore =
@@ -94,12 +136,17 @@ public class SystemWebViewController public constructor(
         get() = mutableStates.value
     override val messages: Flow<WebViewMessage> = mutableMessages
     override val profile: WebViewProfile = config.profile
-    override val cookies: WebViewCookieStore = AppleCookieStore(websiteDataStore.httpCookieStore)
+    override val cookies: WebViewCookieStore =
+        AppleCookieStore(
+            store = websiteDataStore.httpCookieStore,
+            isClosed = { closed.load() },
+            registerAbort = ::registerPendingAbort,
+        )
 
     init {
         config.initialUrl?.takeIf(String::isNotBlank)?.let { url ->
             val initialHeaders = config.initialHeaders.toMap()
-            pendingCommands += { it.loadRequest(request(url, initialHeaders)) }
+            enqueuePendingCommand(PendingCommand({ it.loadRequest(request(url, initialHeaders)) }))
         }
     }
 
@@ -133,12 +180,34 @@ public class SystemWebViewController public constructor(
         script: String,
         callback: (JavaScriptResult) -> Unit,
     ): Unit {
-        withView { view ->
+        check(!closed.load()) { "WebViewController is closed" }
+        val id = requestSeq.incrementAndFetch()
+        val completed = AtomicBoolean(false)
+        val complete: (JavaScriptResult) -> Unit = { result ->
+            if (completed.compareAndSet(false, true)) {
+                unregisterPendingAbort(id)
+                callback(result)
+            }
+        }
+        registerPendingAbort(id) {
+            complete(JavaScriptResult.Error("WebViewController is closed"))
+        }
+        if (closed.load()) {
+            unregisterPendingAbort(id)?.invoke()
+            return
+        }
+        withView(
+            onAbort = { unregisterPendingAbort(id)?.invoke() },
+        ) { view ->
+            if (closed.load()) {
+                complete(JavaScriptResult.Error("WebViewController is closed"))
+                return@withView
+            }
             view.evaluateJavaScript(script) { result, error ->
                 if (error != null) {
-                    callback(JavaScriptResult.Error(error.localizedDescription))
+                    complete(JavaScriptResult.Error(error.localizedDescription))
                 } else {
-                    callback(JavaScriptResult.Value(result?.toString()))
+                    complete(JavaScriptResult.Value(result?.toString()))
                 }
             }
         }
@@ -163,9 +232,9 @@ public class SystemWebViewController public constructor(
     }
 
     override fun close(): Unit {
-        if (closed) return
-        closed = true
-        pendingCommands.clear()
+        if (!closed.compareAndSet(false, true)) return
+        drainPendingCommands()
+        failAllPending()
         nativeView?.configuration?.userContentController?.removeScriptMessageHandlerForName("webviewKmp")
         nativeView?.navigationDelegate = null
         nativeView?.stopLoading()
@@ -173,7 +242,7 @@ public class SystemWebViewController public constructor(
     }
 
     internal fun attach(): WKWebView {
-        check(!closed) { "WebViewController is closed" }
+        check(!closed.load()) { "WebViewController is closed" }
         nativeView?.let { return it }
 
         val configuration = WKWebViewConfiguration()
@@ -198,13 +267,7 @@ public class SystemWebViewController public constructor(
             configuration.userContentController.addUserScript(
                 WKUserScript(
                     source = script.source,
-                    injectionTime =
-                        when (script.injectionTime) {
-                            WebViewUserScriptInjectionTime.DocumentStart ->
-                                WKUserScriptInjectionTime.WKUserScriptInjectionTimeAtDocumentStart
-                            WebViewUserScriptInjectionTime.DocumentEnd ->
-                                WKUserScriptInjectionTime.WKUserScriptInjectionTimeAtDocumentEnd
-                        },
+                    injectionTime = script.injectionTime.toWkInjectionTime(),
                     forMainFrameOnly = script.mainFrameOnly,
                 ),
             )
@@ -221,9 +284,13 @@ public class SystemWebViewController public constructor(
             is UserAgent.Custom -> view.customUserAgent = userAgent.value
         }
 
-        val commands = pendingCommands.toList()
-        pendingCommands.clear()
-        commands.forEach { it(view) }
+        val commands = pendingCommands.exchange(emptyList())
+        if (closed.load()) {
+            commands.forEach { it.abort() }
+            failAllPending()
+            return view
+        }
+        commands.forEach { it.execute(view) }
         refreshState(view)
         return view
     }
@@ -234,6 +301,7 @@ public class SystemWebViewController public constructor(
         view.navigationDelegate = null
         view.stopLoading()
         nativeView = null
+        failAllPending()
     }
 
     internal fun refreshState(view: WKWebView, error: String? = state.error): Unit {
@@ -280,19 +348,139 @@ public class SystemWebViewController public constructor(
         mutableMessages.tryEmit(WebViewMessage(data = data, url = state.url))
     }
 
-    private fun withView(command: (WKWebView) -> Unit): Unit {
-        check(!closed) { "WebViewController is closed" }
+    private fun withView(
+        onAbort: () -> Unit = {},
+        command: (WKWebView) -> Unit,
+    ): Unit {
+        check(!closed.load()) { "WebViewController is closed" }
         val view = nativeView
-        if (view == null) pendingCommands += command else command(view)
+        if (view == null) {
+            enqueuePendingCommand(PendingCommand(command, onAbort))
+            if (closed.load()) {
+                drainPendingCommands()
+            }
+        } else {
+            command(view)
+        }
+    }
+
+    private fun enqueuePendingCommand(command: PendingCommand) {
+        while (true) {
+            val current = pendingCommands.load()
+            if (pendingCommands.compareAndSet(current, current + command)) return
+        }
+    }
+
+    private fun drainPendingCommands() {
+        val drained = pendingCommands.exchange(emptyList())
+        drained.forEach { it.abort() }
+    }
+
+    private fun registerPendingAbort(abort: () -> Unit): () -> Unit {
+        val id = requestSeq.incrementAndFetch()
+        registerPendingAbort(id, abort)
+        return { unregisterPendingAbort(id) }
+    }
+
+    private fun registerPendingAbort(id: Long, abort: () -> Unit) {
+        while (true) {
+            val current = pendingAborts.load()
+            if (pendingAborts.compareAndSet(current, current + (id to abort))) return
+        }
+    }
+
+    private fun unregisterPendingAbort(id: Long): (() -> Unit)? {
+        while (true) {
+            val current = pendingAborts.load()
+            val existing = current[id] ?: return null
+            if (pendingAborts.compareAndSet(current, current - id)) return existing
+        }
+    }
+
+    private fun failAllPending() {
+        val drained = pendingAborts.exchange(emptyMap())
+        drained.values.forEach { it.invoke() }
     }
 
     private fun request(url: String, headers: Map<String, String>): NSMutableURLRequest {
         val nsUrl = NSURL.URLWithString(url) ?: error("Invalid URL: $url")
         return NSMutableURLRequest.requestWithURL(nsUrl).apply {
-            headers.forEach { (name, value) -> setValue(value, name) }
+            headers.forEach { (key, value) -> setValue(value, key) }
         }
     }
+
+    private fun WebViewUserScriptInjectionTime.toWkInjectionTime(): WKUserScriptInjectionTime =
+        when (this) {
+            WebViewUserScriptInjectionTime.DocumentStart ->
+                WKUserScriptInjectionTime.WKUserScriptInjectionTimeAtDocumentStart
+            WebViewUserScriptInjectionTime.DocumentEnd ->
+                WKUserScriptInjectionTime.WKUserScriptInjectionTimeAtDocumentEnd
+        }
+
+    override suspend fun clearData(): Unit {
+        check(!closed.load()) { "WebViewController is closed" }
+        try {
+            cookies.clear()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+        clearAppleDataStore(
+            store = websiteDataStore,
+            isClosed = { closed.load() },
+            registerAbort = ::registerPendingAbort,
+        )
+    }
 }
+
+private suspend fun clearAppleDataStore(
+    store: WKWebsiteDataStore,
+    isClosed: () -> Boolean = { false },
+    registerAbort: (() -> Unit) -> () -> Unit = { {} },
+): Unit =
+    suspendCancellableCoroutine { continuation ->
+        if (isClosed()) {
+            if (continuation.isActive) {
+                continuation.resumeWithException(IllegalStateException("WebViewController is closed"))
+            }
+            return@suspendCancellableCoroutine
+        }
+        val completed = AtomicBoolean(false)
+        var unregister: () -> Unit = {}
+        val finishError: (Throwable) -> Unit = { error ->
+            if (completed.compareAndSet(false, true)) {
+                unregister()
+                if (continuation.isActive) continuation.resumeWithException(error)
+            }
+        }
+        unregister = registerAbort {
+            finishError(IllegalStateException("WebViewController is closed"))
+        }
+        continuation.invokeOnCancellation {
+            completed.store(true)
+            unregister()
+        }
+        if (isClosed()) {
+            finishError(IllegalStateException("WebViewController is closed"))
+            return@suspendCancellableCoroutine
+        }
+        store.removeDataOfTypes(
+            WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince = NSDate.distantPast,
+        ) {
+            if (completed.compareAndSet(false, true)) {
+                unregister()
+                if (continuation.isActive) continuation.resume(Unit)
+            }
+        }
+    }
+
+private suspend fun removeAppleDataStore(identifier: NSUUID): Unit =
+    suspendCancellableCoroutine { continuation ->
+        WKWebsiteDataStore.removeDataStoreForIdentifier(identifier) { _ ->
+            if (continuation.isActive) continuation.resume(Unit)
+        }
+    }
 
 private fun supportsPersistentAppleProfiles(): Boolean =
     NSProcessInfo.processInfo.operatingSystemVersion.useContents { majorVersion >= 17 }

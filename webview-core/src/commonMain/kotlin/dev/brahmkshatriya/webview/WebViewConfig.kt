@@ -38,17 +38,17 @@ public data class WebViewUserScript(
     }
 }
 
-public fun validateWebViewRequestHeaders(headers: Map<String, String>): Unit {
-    headers.forEach { (name, value) ->
-        require(name.isNotBlank()) { "Header name must not be blank" }
+public fun validateWebViewRequestHeaders(headers: Map<String, String>) {
+    headers.forEach { (key, value) ->
+        require(key.isNotBlank()) { "Header name must not be blank" }
         require(
-            name.none {
+            key.none {
                 it == ':' || it == '\r' || it == '\n' || it == '\u0000' ||
                     it.code <= 0x20 || it.code >= 0x7f
             },
-        ) { "Invalid header name: $name" }
+        ) { "Invalid header name: $key" }
         require(value.none { it == '\r' || it == '\n' || it == '\u0000' }) {
-            "Invalid header value for $name"
+            "Invalid header value for $key"
         }
     }
 }

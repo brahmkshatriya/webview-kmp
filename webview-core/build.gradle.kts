@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     kotlin("multiplatform")
     id("com.android.kotlin.multiplatform.library")
@@ -10,6 +12,11 @@ val coroutinesVersion = providers.gradleProperty("coroutinesVersion").get()
 
 kotlin {
     explicitApi()
+    jvm {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+        }
+    }
     android {
         namespace = "dev.brahmkshatriya.webview.core"
         compileSdk = androidCompileSdk
