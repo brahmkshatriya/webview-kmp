@@ -30,6 +30,10 @@ docker run --rm \
         trap restore_workspace_ownership EXIT
 
         export DEBIAN_FRONTEND=noninteractive
+        export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+        export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime}"
+        mkdir -p "$XDG_RUNTIME_DIR"
+        chmod 700 "$XDG_RUNTIME_DIR"
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends \
             ca-certificates curl git unzip xz-utils \
