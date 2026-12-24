@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -288,7 +289,12 @@ public class SystemWebViewController public constructor(
             sweepAndroidEphemeralProfilesSync(excludeProfileName = androidProfileName)
         }
 
-        val view = WebView(context)
+        val view = WebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
         androidProfileName?.let { profileName ->
             if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                 WebViewCompat.setProfile(view, profileName)
@@ -298,7 +304,14 @@ public class SystemWebViewController public constructor(
         nativeView = view
         view.settings.javaScriptEnabled = config.javaScript == JavaScriptMode.Enabled
         view.settings.domStorageEnabled = true
+        view.settings.useWideViewPort = true
+        view.settings.loadWithOverviewMode = true
         view.settings.mediaPlaybackRequiresUserGesture = config.mediaPlaybackRequiresUserGesture
+        runCatching {
+            val cookieManager = profileCookieManager ?: CookieManager.getInstance()
+            cookieManager.setAcceptCookie(true)
+            cookieManager.setAcceptThirdPartyCookies(view, true)
+        }
         when (val userAgent = config.userAgent) {
             UserAgent.Default -> Unit
             is UserAgent.Custom -> view.settings.userAgentString = userAgent.value
@@ -354,9 +367,6 @@ public class SystemWebViewController public constructor(
         val profileName = androidProfileName ?: return
         mainHandler.post {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return@post
-            if (attempt == 0) {
-                runCatching { clearAndroidProfileDataSync(profileName) }
-            }
             try {
                 ProfileStore.getInstance().deleteProfile(profileName)
             } catch (failure: IllegalStateException) {
@@ -366,6 +376,7 @@ public class SystemWebViewController public constructor(
                         EPHEMERAL_DELETE_BACKOFF_MS[attempt],
                     )
                 } else {
+                    runCatching { clearAndroidProfileDataSync(profileName) }
                     Log.w(TAG, "Could not delete ephemeral WebView profile $profileName", failure)
                 }
             }
@@ -463,6 +474,7 @@ public class SystemWebViewController public constructor(
                 if (request.isForMainFrame) {
                     updateState(
                         view,
+                        url = request.url.toString(),
                         error = error.description?.toString() ?: "WebView load failed",
                     )
                 }
@@ -485,7 +497,7 @@ public class SystemWebViewController public constructor(
             }
         }
 
-    private fun handleNavigation(
+    internal fun handleNavigation(
         view: WebView,
         request: WebViewNavigationRequest,
     ): Boolean =
@@ -505,7 +517,7 @@ public class SystemWebViewController public constructor(
             }
         }
 
-    private fun injectScripts(
+    internal fun injectScripts(
         view: WebView,
         injectionTime: WebViewUserScriptInjectionTime,
     ) {
@@ -526,7 +538,7 @@ public class SystemWebViewController public constructor(
             }
         }
 
-    private fun updateState(
+    internal fun updateState(
         view: WebView,
         url: String? = view.url,
         title: String? = view.title,
@@ -555,7 +567,7 @@ private const val EPHEMERAL_PROFILE_PREFIX: String = "webview-kmp-ephemeral-"
 private val EPHEMERAL_DELETE_BACKOFF_MS: LongArray = longArrayOf(100L, 250L, 500L, 1000L, 1500L)
 private val androidMainHandler: Handler = Handler(Looper.getMainLooper())
 
-private suspend fun <T> onAndroidMain(
+internal suspend fun <T> onAndroidMain(
     isClosed: () -> Boolean = { false },
     registerAbort: (() -> Unit) -> () -> Unit = { {} },
     block: () -> T,
@@ -603,7 +615,7 @@ private suspend fun <T> onAndroidMain(
     if (Looper.myLooper() == Looper.getMainLooper()) run() else androidMainHandler.post(run)
 }
 
-private fun clearAndroidCookieManagerSync(manager: CookieManager) {
+internal fun clearAndroidCookieManagerSync(manager: CookieManager) {
     runCatching {
         manager.removeAllCookies {
             runCatching { manager.flush() }
@@ -611,7 +623,7 @@ private fun clearAndroidCookieManagerSync(manager: CookieManager) {
     }
 }
 
-private fun clearAndroidProfileDataSync(profileName: String) {
+internal fun clearAndroidProfileDataSync(profileName: String) {
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
     runCatching {
         ProfileStore.getInstance().getProfile(profileName)?.let { profile ->
@@ -621,13 +633,12 @@ private fun clearAndroidProfileDataSync(profileName: String) {
     }
 }
 
-private fun sweepAndroidEphemeralProfilesSync(excludeProfileName: String? = null) {
+internal fun sweepAndroidEphemeralProfilesSync(excludeProfileName: String? = null) {
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
     val store = runCatching { ProfileStore.getInstance() }.getOrNull() ?: return
     val names = runCatching { store.allProfileNames }.getOrNull().orEmpty()
     for (name in names) {
         if (!name.startsWith(EPHEMERAL_PROFILE_PREFIX) || name == excludeProfileName) continue
-        clearAndroidProfileDataSync(name)
         runCatching { store.deleteProfile(name) }
     }
 }
@@ -640,14 +651,14 @@ private object DetachedWebViewClient : WebViewClient() {
     ): Boolean = true
 }
 
-private suspend fun sweepAndroidEphemeralProfiles() {
+internal suspend fun sweepAndroidEphemeralProfiles() {
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return
     onAndroidMain {
         sweepAndroidEphemeralProfilesSync()
     }
 }
 
-private fun WebViewProfile.androidProfileName(): String? =
+internal fun WebViewProfile.androidProfileName(): String? =
     when (this) {
         WebViewProfile.Default -> null
         WebViewProfile.Ephemeral -> "$EPHEMERAL_PROFILE_PREFIX${UUID.randomUUID()}"

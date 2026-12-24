@@ -26,12 +26,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import platform.posix.AF_INET
+import platform.posix.EINTR
 import platform.posix.IPPROTO_TCP
+import platform.posix.MSG_NOSIGNAL
 import platform.posix.SOCK_STREAM
 import platform.posix.addrinfo
 import platform.posix.bind
 import platform.posix.close
 import platform.posix.connect
+import platform.posix.errno
 import platform.posix.freeaddrinfo
 import platform.posix.getaddrinfo
 import platform.posix.getsockname
@@ -43,6 +46,10 @@ import platform.posix.send
 import platform.posix.sockaddr_in
 import platform.posix.socket
 import platform.posix.socklen_tVar
+
+internal class BrowserTransportException(
+    message: String,
+) : IllegalStateException(message)
 
 internal data class BrowserPageSnapshot(
     val url: String?,
@@ -122,9 +129,10 @@ internal fun allocateLoopbackPort(): Int {
 internal suspend fun connectChromiumPageSession(
     port: Int,
     expectedUrl: String? = null,
+    maxAttempts: Int = 160,
 ): BrowserPageSession {
     var lastFailure: Throwable? = null
-    repeat(160) {
+    repeat(maxAttempts) {
         try {
             val targets = browserJson.parseToJsonElement(fetchChromiumTargetList(port)).jsonArray
             val pages =
@@ -143,7 +151,6 @@ internal suspend fun connectChromiumPageSession(
                 val rpc = WebSocketRpc.connect(port, path)
                 try {
                     rpc.call("Page.enable")
-                    rpc.call("Runtime.enable")
                     return ChromiumPageSession(rpc)
                 } catch (failure: Throwable) {
                     runCatching { rpc.close() }
@@ -163,9 +170,10 @@ internal suspend fun connectChromiumPageSession(
 internal suspend fun connectFirefoxPageSession(
     port: Int,
     expectedUrl: String? = null,
+    maxAttempts: Int = 160,
 ): BrowserPageSession {
     var lastFailure: Throwable? = null
-    repeat(160) {
+    repeat(maxAttempts) {
         try {
             val rpc = WebSocketRpc.connect(port, "/session")
             try {
@@ -217,6 +225,9 @@ internal suspend fun connectFirefoxPageSession(
 private class ChromiumPageSession(
     private val rpc: WebSocketRpc,
 ) : BrowserPageSession {
+    private var lastCanGoBack: Boolean = false
+    private var lastCanGoForward: Boolean = false
+
     override suspend fun navigate(url: String, headers: Map<String, String>) {
         if (headers.isEmpty()) {
             rpc.call("Page.navigate", buildJsonObject { put("url", url) })
@@ -320,24 +331,39 @@ private class ChromiumPageSession(
     }
 
     override suspend fun snapshot(): BrowserPageSnapshot {
-        val payload = evaluateSnapshotPayload()
-        val state = browserJson.parseToJsonElement(payload).jsonObject
-        val history = rpc.call("Page.getNavigationHistory")["result"]?.jsonObject
+        val state = readDocumentSnapshotOrNull()
+        val history = readNavigationHistoryOrNull()
         val index = history?.get("currentIndex")?.jsonPrimitive?.intOrNull ?: 0
         val entries = history?.get("entries")?.jsonArray ?: JsonArray(emptyList())
+        val activeEntry = entries.getOrNull(index)?.jsonObject
+        val historyUrl = activeEntry?.get("url")?.jsonPrimitive?.contentOrNull
+        val historyTitle = activeEntry?.get("title")?.jsonPrimitive?.contentOrNull
+        if (history != null) {
+            lastCanGoBack = index > 0
+            lastCanGoForward = index >= 0 && index < entries.lastIndex
+        }
+        if (state == null) {
+            return BrowserPageSnapshot(
+                url = historyUrl,
+                title = historyTitle,
+                isLoading = true,
+                progress = 0.5f,
+                canGoBack = lastCanGoBack,
+                canGoForward = lastCanGoForward,
+            )
+        }
         val loading = state["readyState"]?.jsonPrimitive?.contentOrNull != "complete"
         return BrowserPageSnapshot(
-            url = state["url"]?.jsonPrimitive?.contentOrNull,
-            title = state["title"]?.jsonPrimitive?.contentOrNull,
+            url = state["url"]?.jsonPrimitive?.contentOrNull ?: historyUrl,
+            title = state["title"]?.jsonPrimitive?.contentOrNull ?: historyTitle,
             isLoading = loading,
             progress = if (loading) 0.5f else 1f,
-            canGoBack = index > 0,
-            canGoForward = index >= 0 && index < entries.lastIndex,
+            canGoBack = lastCanGoBack,
+            canGoForward = lastCanGoForward,
         )
     }
 
     override suspend fun getCookies(url: String): List<WebViewCookie> {
-        rpc.call("Network.enable")
         val cookies = rpc.call(
             "Network.getCookies",
             buildJsonObject { put("urls", JsonArray(listOf(JsonPrimitive(url)))) },
@@ -348,7 +374,6 @@ private class ChromiumPageSession(
     }
 
     override suspend fun setCookie(url: String, cookie: WebViewCookie) {
-        rpc.call("Network.enable")
         val result = rpc.call(
             "Network.setCookie",
             buildJsonObject {
@@ -369,7 +394,6 @@ private class ChromiumPageSession(
     }
 
     override suspend fun deleteCookie(url: String, cookie: WebViewCookie) {
-        rpc.call("Network.enable")
         rpc.call(
             "Network.deleteCookies",
             buildJsonObject {
@@ -382,7 +406,6 @@ private class ChromiumPageSession(
     }
 
     override suspend fun clearCookies() {
-        rpc.call("Network.enable")
         rpc.call("Network.clearBrowserCookies")
     }
 
@@ -397,6 +420,28 @@ private class ChromiumPageSession(
         rpc.call("Page.navigateToHistoryEntry", buildJsonObject { put("entryId", entryId) })
     }
 
+    private suspend fun readNavigationHistoryOrNull(): JsonObject? =
+        try {
+            rpc.call("Page.getNavigationHistory")["result"]?.jsonObject
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: BrowserTransportException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+
+    private suspend fun readDocumentSnapshotOrNull(): JsonObject? =
+        try {
+            browserJson.parseToJsonElement(evaluateSnapshotPayload()).jsonObject
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: BrowserTransportException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+
     private suspend fun evaluateSnapshotPayload(): String {
         val response =
             rpc.call(
@@ -406,7 +451,7 @@ private class ChromiumPageSession(
                         "expression",
                         "JSON.stringify({url:location.href,title:document.title,readyState:document.readyState})",
                     )
-                    put("awaitPromise", true)
+                    put("awaitPromise", false)
                     put("returnByValue", true)
                 },
             )
@@ -950,7 +995,7 @@ private class SimpleWebSocket private constructor(
             when (opcode) {
                 0x0 -> check(receivingText) { "Unexpected WebSocket continuation frame" }
                 0x1 -> receivingText = true
-                0x8 -> error("Browser debugger WebSocket closed")
+                0x8 -> throw BrowserTransportException("Browser debugger WebSocket closed")
                 0x9 -> {
                     sendFrame(0xA, payload)
                     continue
@@ -1053,9 +1098,10 @@ private class BufferedTcpSocket(
                     descriptor,
                     pinned.addressOf(offset),
                     (bytes.size - offset).convert(),
-                    0,
+                    MSG_NOSIGNAL,
                 ).toInt()
-                check(written > 0) { "TCP write failed" }
+                if (written < 0 && errno == EINTR) continue
+                if (written <= 0) throw BrowserTransportException("TCP write failed")
                 offset += written
             }
         }
@@ -1104,18 +1150,21 @@ private class BufferedTcpSocket(
     }
 
     private fun fill() {
-        val next = receiveChunk() ?: error("TCP connection closed")
+        val next = receiveChunk() ?: throw BrowserTransportException("TCP connection closed")
         buffered += next
     }
 
     private fun receiveChunk(): ByteArray? {
         val bytes = ByteArray(8192)
-        val received = bytes.usePinned { pinned ->
-            recv(descriptor, pinned.addressOf(0), bytes.size.convert(), 0).toInt()
+        while (true) {
+            val received = bytes.usePinned { pinned ->
+                recv(descriptor, pinned.addressOf(0), bytes.size.convert(), 0).toInt()
+            }
+            if (received < 0 && errno == EINTR) continue
+            if (received < 0) throw BrowserTransportException("TCP read failed")
+            if (received == 0) return null
+            return bytes.copyOf(received)
         }
-        check(received >= 0) { "TCP read failed" }
-        if (received == 0) return null
-        return bytes.copyOf(received)
     }
 }
 

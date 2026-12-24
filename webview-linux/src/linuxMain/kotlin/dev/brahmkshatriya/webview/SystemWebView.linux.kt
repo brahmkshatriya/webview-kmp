@@ -200,18 +200,18 @@ internal class BrowserAppViewController(
     override val profile: WebViewProfile = config.profile
     override val cookies: WebViewCookieStore = object : WebViewCookieStore {
         override suspend fun get(url: String): List<WebViewCookie> =
-            sessionReady.await().getCookies(url)
+            currentSession().getCookies(url)
 
         override suspend fun set(url: String, cookie: WebViewCookie) {
-            sessionReady.await().setCookie(url, cookie)
+            currentSession().setCookie(url, cookie)
         }
 
         override suspend fun delete(url: String, cookie: WebViewCookie) {
-            sessionReady.await().deleteCookie(url, cookie)
+            currentSession().deleteCookie(url, cookie)
         }
 
         override suspend fun clear() {
-            sessionReady.await().clearCookies()
+            currentSession().clearCookies()
         }
     }
 
@@ -223,7 +223,7 @@ internal class BrowserAppViewController(
             "Could not create browser profile directory $profileDirectory"
         }
         configureProfile()
-        val initialUrl = config.initialUrl ?: INITIAL_BROWSER_URL
+        val initialUrl = config.initialUrl ?: initialBrowserUrl(browser.family)
         val initialHeaders =
             if (config.initialUrl != null) config.initialHeaders.toMap() else emptyMap()
         mutableStates.value = WebViewState(url = initialUrl, isLoading = true)
@@ -273,12 +273,18 @@ internal class BrowserAppViewController(
         }
     }
 
-    private suspend fun connectBrowserSession(): BrowserPageSession =
+    private suspend fun currentSession(): BrowserPageSession =
+        pageSessionRef.load() ?: sessionReady.await()
+
+    private suspend fun connectBrowserSession(
+        expectedUrl: String? = initialBrowserUrl(browser.family),
+        maxAttempts: Int = 160,
+    ): BrowserPageSession =
         when (browser.family) {
             LinuxBrowserFamily.Chromium ->
-                connectChromiumPageSession(remoteDebuggingPort, INITIAL_BROWSER_URL)
+                connectChromiumPageSession(remoteDebuggingPort, expectedUrl, maxAttempts)
             LinuxBrowserFamily.Firefox ->
-                connectFirefoxPageSession(remoteDebuggingPort, INITIAL_BROWSER_URL)
+                connectFirefoxPageSession(remoteDebuggingPort, expectedUrl, maxAttempts)
         }
 
     private suspend fun initializeSession(
@@ -295,17 +301,72 @@ internal class BrowserAppViewController(
         }
     }
 
-    private suspend fun pollSessionState(session: BrowserPageSession) {
-        refreshFromSession(session)
+    private suspend fun pollSessionState(initialSession: BrowserPageSession) {
+        var activeSession = initialSession
+        var consecutiveFailures = 0
         while (!closed.load()) {
+            val failure = tryRefreshFromSession(activeSession)
+            if (failure == null) {
+                consecutiveFailures = 0
+                delay(100.milliseconds)
+                continue
+            }
+            consecutiveFailures += 1
+            val shouldReconnect = failure is BrowserTransportException || consecutiveFailures >= 5
+            val reconnected = if (shouldReconnect) reconnectSession(activeSession) else null
+            if (reconnected != null) {
+                activeSession = reconnected
+                consecutiveFailures = 0
+                continue
+            }
             delay(100.milliseconds)
+        }
+    }
+
+    private suspend fun tryRefreshFromSession(session: BrowserPageSession): Throwable? =
+        try {
+            refreshFromSession(session)
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (failure: Throwable) {
+            failure
+        }
+
+    private suspend fun reconnectSession(previous: BrowserPageSession): BrowserPageSession? {
+        if (closed.load()) return null
+        val next =
             try {
-                refreshFromSession(session)
+                connectBrowserSession(expectedUrl = mutableStates.value.url, maxAttempts = 40)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
+                return null
             }
+        if (closed.load()) {
+            runCatching { next.close() }
+            return null
         }
+        try {
+            next.installUserScripts(config.userScripts)
+        } catch (e: CancellationException) {
+            runCatching { next.close() }
+            throw e
+        } catch (_: Throwable) {
+            runCatching { next.close() }
+            return null
+        }
+        val displaced = pageSessionRef.exchange(next)
+        if (displaced != null && displaced !== next) {
+            runCatching { displaced.close() }
+        } else if (previous !== next) {
+            runCatching { previous.close() }
+        }
+        if (closed.load()) {
+            pageSessionRef.exchange(null)?.let { runCatching { it.close() } }
+            return null
+        }
+        return next
     }
 
     override fun loadUrl(url: String, headers: Map<String, String>) {
@@ -400,10 +461,10 @@ internal class BrowserAppViewController(
     private suspend fun handlePageOperation(command: BrowserCommand.PageOperation) {
         try {
             if (closed.load()) return
-            val session = sessionReady.await()
+            val session = currentSession()
             if (closed.load()) return
             command.operation(session)
-            refreshFromSession(session)
+            tryRefreshFromSession(session)
         } catch (e: CancellationException) {
             throw e
         } catch (failure: Throwable) {
@@ -423,7 +484,7 @@ internal class BrowserAppViewController(
                 if (closed.load()) {
                     JavaScriptResult.Error("WebViewController is closed")
                 } else {
-                    sessionReady.await().evaluateJavaScript(command.script)
+                    currentSession().evaluateJavaScript(command.script)
                 }
             } catch (e: CancellationException) {
                 command.callback(JavaScriptResult.Error("WebViewController is closed"))
@@ -492,7 +553,7 @@ internal class BrowserAppViewController(
                         UserAgent.Default -> Unit
                         is UserAgent.Custom -> add("--user-agent=${shellQuote(userAgent.value)}")
                     }
-                    add("--app=${shellQuote(INITIAL_BROWSER_URL)}")
+                    add("--app=${shellQuote(initialBrowserUrl(LinuxBrowserFamily.Chromium))}")
                 }.joinToString(" ")
 
             LinuxBrowserFamily.Firefox ->
@@ -505,7 +566,7 @@ internal class BrowserAppViewController(
                     add(shellQuote(profileDirectory))
                     add("--remote-debugging-port")
                     add(remoteDebuggingPort.toString())
-                    add(shellQuote(INITIAL_BROWSER_URL))
+                    add(shellQuote(initialBrowserUrl(LinuxBrowserFamily.Firefox)))
                 }.joinToString(" ")
         }
 
@@ -617,7 +678,13 @@ private fun profileDirectory(
 
 private fun shellQuote(value: String): String = "'${value.replace("'", "'\\''")}'"
 
-private const val INITIAL_BROWSER_URL: String = "about:blank"
+private fun initialBrowserUrl(family: LinuxBrowserFamily): String =
+    when (family) {
+        // Chromium's --app flag rejects about: as a non-web-safe pseudo-scheme and falls back to
+        // a normal tabbed browser window; data: is web-safe and opens chromeless.
+        LinuxBrowserFamily.Chromium -> "data:text/html,"
+        LinuxBrowserFamily.Firefox -> "about:blank"
+    }
 
 private fun writeTextFile(path: String, value: String) {
     val file = checkNotNull(fopen(path, "wb")) { "Could not open $path for writing" }
