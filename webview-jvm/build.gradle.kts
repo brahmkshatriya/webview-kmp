@@ -30,8 +30,35 @@ val linuxInteropDir = rootProject.layout.projectDirectory.dir("webview-linux/src
 val linuxIncludeDir = linuxInteropDir.dir("include")
 val windowsInteropDir = rootProject.layout.projectDirectory.dir("webview-windows/src/nativeInterop/windows")
 val windowsIncludeDir = windowsInteropDir.dir("include")
+val commonNativeIncludeDir = rootProject.layout.projectDirectory.dir("webview-core/src/nativeInterop/common/include")
 val macosInteropDir = layout.projectDirectory.dir("src/nativeInterop/macos")
 val macosIncludeDir = macosInteropDir.dir("include")
+
+val wpeBridgeSources = listOf(
+    "system_webview_wpe.cpp",
+    "wpe_webview_render.cpp",
+    "wpe_webview_navigation.cpp",
+    "wpe_webview_cookies.cpp",
+    "wpe_webview_input.cpp",
+).map { linuxInteropDir.file(it) }
+val wpeBridgeInputs = wpeBridgeSources + listOf(
+    linuxInteropDir.file("wpe_webview_internal.hpp"),
+    linuxIncludeDir.file("system_webview_wpe.h"),
+    commonNativeIncludeDir.file("ktn_webview_bridge_common.hpp"),
+)
+
+val windowsBridgeSources = listOf(
+    "system_webview2.cpp",
+    "webview2_navigation.cpp",
+    "webview2_render_input.cpp",
+    "webview2_cookies.cpp",
+).map { windowsInteropDir.file(it) }
+val windowsBridgeInputs = windowsBridgeSources + listOf(
+    windowsInteropDir.file("webview2_internal.hpp"),
+    windowsIncludeDir.file("system_webview2.h"),
+    windowsIncludeDir.file("EventToken.h"),
+    commonNativeIncludeDir.file("ktn_webview_bridge_common.hpp"),
+)
 
 val konanDepsDir = file("${System.getProperty("user.home")}/.konan/dependencies")
 val konanMingwSysroot = konanDepsDir.listFiles()
@@ -46,13 +73,30 @@ val konanLlvmClang = konanDepsDir.listFiles()
 val webView2SdkVersion = providers.gradleProperty("webView2SdkVersion").get()
 val webView2SdkDir = rootProject.layout.projectDirectory.dir("webview-windows/build/webview2-sdk/$webView2SdkVersion")
 
+fun jvmWpeBridgeScript(missingMessage: String, outputPath: String): String {
+    val quotedSources = wpeBridgeSources.joinToString(" ") { "\"${it.asFile.absolutePath}\"" }
+    return """
+        set -euo pipefail
+        if [[ -z "${'$'}WEBVIEW_KMP_WPE_CXX" || -z "${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" ]]; then
+          echo "$missingMessage" >&2
+          exit 2
+        fi
+        "${'$'}WEBVIEW_KMP_WPE_CXX" -shared -std=c++17 -O2 -fPIC -w -DKTN_WPE_PIXEL_ONLY \
+          $("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --cflags wpe-webkit-2.0) \
+          -I"${linuxInteropDir.asFile.absolutePath}" \
+          -I"${linuxIncludeDir.asFile.absolutePath}" \
+          -I"${commonNativeIncludeDir.asFile.absolutePath}" \
+          $quotedSources \
+          $("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --libs wpe-webkit-2.0) \
+          -lpthread \
+          -o "$outputPath"
+    """.trimIndent()
+}
+
 val buildJvmWpeLinuxX64 = tasks.register<Exec>("buildJvmWpeBridgeLinuxX64") {
     description = "Builds the Linux x86_64 WPE WebKit JNI/JNA shared library for the JVM backend."
     val output = jvmBridgeRoot.map { it.file("linux-x86_64/libwebview_kmp_wpe.so") }
-    inputs.files(
-        linuxInteropDir.file("system_webview_wpe.cpp"),
-        linuxIncludeDir.file("system_webview_wpe.h"),
-    )
+    inputs.files(wpeBridgeInputs)
     outputs.file(output)
     doFirst { output.get().asFile.parentFile.mkdirs() }
     val compiler = providers.environmentVariable("WEBVIEW_KMP_JVM_LINUX_X64_CXX").orNull
@@ -64,30 +108,17 @@ val buildJvmWpeLinuxX64 = tasks.register<Exec>("buildJvmWpeBridgeLinuxX64") {
     commandLine(
         "bash",
         "-lc",
-        """
-            set -euo pipefail
-            if [[ -z "${'$'}WEBVIEW_KMP_WPE_CXX" || -z "${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" ]]; then
-              echo "Linux x64 JVM WPE bridge requires an x86_64 Linux host or WEBVIEW_KMP_JVM_LINUX_X64_CXX/PKG_CONFIG." >&2
-              exit 2
-            fi
-            "${'$'}WEBVIEW_KMP_WPE_CXX" -shared -std=c++17 -O2 -fPIC -w -DKTN_WPE_PIXEL_ONLY \
-              $("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --cflags wpe-webkit-2.0) \
-              -I${linuxIncludeDir.asFile.absolutePath} \
-              ${linuxInteropDir.file("system_webview_wpe.cpp").asFile.absolutePath} \
-              $("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --libs wpe-webkit-2.0) \
-              -lpthread \
-              -o ${output.get().asFile.absolutePath}
-        """.trimIndent(),
+        jvmWpeBridgeScript(
+            missingMessage = "Linux x64 JVM WPE bridge requires an x86_64 Linux host or WEBVIEW_KMP_JVM_LINUX_X64_CXX/PKG_CONFIG.",
+            outputPath = output.get().asFile.absolutePath,
+        ),
     )
 }
 
 val buildJvmWpeLinuxArm64 = tasks.register<Exec>("buildJvmWpeBridgeLinuxArm64") {
     description = "Builds the Linux arm64 WPE WebKit JNI/JNA shared library for the JVM backend."
     val output = jvmBridgeRoot.map { it.file("linux-aarch64/libwebview_kmp_wpe.so") }
-    inputs.files(
-        linuxInteropDir.file("system_webview_wpe.cpp"),
-        linuxIncludeDir.file("system_webview_wpe.h"),
-    )
+    inputs.files(wpeBridgeInputs)
     outputs.file(output)
     doFirst { output.get().asFile.parentFile.mkdirs() }
     val compiler = providers.environmentVariable("WEBVIEW_KMP_JVM_LINUX_ARM64_CXX").orNull
@@ -99,20 +130,10 @@ val buildJvmWpeLinuxArm64 = tasks.register<Exec>("buildJvmWpeBridgeLinuxArm64") 
     commandLine(
         "bash",
         "-lc",
-        """
-            set -euo pipefail
-            if [[ -z "${'$'}WEBVIEW_KMP_WPE_CXX" || -z "${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" ]]; then
-              echo "Linux arm64 JVM WPE bridge requires an arm64 Linux host or WEBVIEW_KMP_JVM_LINUX_ARM64_CXX/PKG_CONFIG." >&2
-              exit 2
-            fi
-            "${'$'}WEBVIEW_KMP_WPE_CXX" -shared -std=c++17 -O2 -fPIC -w -DKTN_WPE_PIXEL_ONLY \
-              $("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --cflags wpe-webkit-2.0) \
-              -I${linuxIncludeDir.asFile.absolutePath} \
-              ${linuxInteropDir.file("system_webview_wpe.cpp").asFile.absolutePath} \
-              $("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --libs wpe-webkit-2.0) \
-              -lpthread \
-              -o ${output.get().asFile.absolutePath}
-        """.trimIndent(),
+        jvmWpeBridgeScript(
+            missingMessage = "Linux arm64 JVM WPE bridge requires an arm64 Linux host or WEBVIEW_KMP_JVM_LINUX_ARM64_CXX/PKG_CONFIG.",
+            outputPath = output.get().asFile.absolutePath,
+        ),
     )
 }
 
@@ -122,11 +143,7 @@ val buildJvmWebView2WindowsX64 = tasks.register<Exec>("buildJvmWebView2BridgeWin
     val outputDir = jvmBridgeRoot.map { it.dir("windows-x86_64") }
     val outputDll = outputDir.map { it.file("webview_kmp_webview2.dll") }
     val outputLoader = outputDir.map { it.file("WebView2Loader.dll") }
-    inputs.files(
-        windowsInteropDir.file("system_webview2.cpp"),
-        windowsIncludeDir.file("system_webview2.h"),
-        windowsIncludeDir.file("EventToken.h"),
-    )
+    inputs.files(windowsBridgeInputs)
     outputs.files(outputDll, outputLoader)
     doFirst {
         outputDir.get().asFile.mkdirs()
@@ -155,9 +172,11 @@ val buildJvmWebView2WindowsX64 = tasks.register<Exec>("buildJvmWebView2BridgeWin
                 "-D_UNICODE",
                 "-D_WIN32_WINNT=0x0A00",
                 "-DKTN_WEBVIEW2_SHARED",
+                "-I${windowsInteropDir.asFile.absolutePath}",
                 "-I${windowsIncludeDir.asFile.absolutePath}",
+                "-I${commonNativeIncludeDir.asFile.absolutePath}",
                 "-I${sdkInclude.absolutePath}",
-                windowsInteropDir.file("system_webview2.cpp").asFile.absolutePath,
+            ) + windowsBridgeSources.map { it.asFile.absolutePath } + listOf(
                 "-static",
                 "-static-libgcc",
                 "-static-libstdc++",

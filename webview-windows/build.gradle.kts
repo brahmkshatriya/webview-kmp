@@ -24,8 +24,23 @@ val webView2LoaderDll = webView2SdkDir.map { it.file("runtime/x64/WebView2Loader
 val webView2License = webView2SdkDir.map { it.file("runtime/LICENSE.txt") }
 val windowsInteropDir = layout.projectDirectory.dir("src/nativeInterop/windows")
 val windowsInteropIncludeDir = windowsInteropDir.dir("include")
+val commonNativeIncludeDir = rootProject.layout.projectDirectory.dir("webview-core/src/nativeInterop/common/include")
 val windowsBridgeDir = layout.buildDirectory.dir("native-bridge/mingwX64")
-val windowsBridgeObject = windowsBridgeDir.map { it.file("system_webview2.o") }
+val windowsBridgeSources = listOf(
+    "system_webview2.cpp",
+    "webview2_navigation.cpp",
+    "webview2_render_input.cpp",
+    "webview2_cookies.cpp",
+)
+val windowsBridgeHeaders = listOf(
+    windowsInteropDir.file("webview2_internal.hpp"),
+    windowsInteropIncludeDir.file("system_webview2.h"),
+    windowsInteropIncludeDir.file("EventToken.h"),
+    commonNativeIncludeDir.file("ktn_webview_bridge_common.hpp"),
+)
+val windowsBridgeObjects = windowsBridgeSources.map { sourceName ->
+    windowsBridgeDir.map { it.file(sourceName.removeSuffix(".cpp") + ".o") }
+}
 val windowsBridgeArchive = windowsBridgeDir.map { it.file("libktnative-webview2.a") }
 
 val prepareWebView2Sdk = tasks.register("prepareWebView2Sdk") {
@@ -63,42 +78,58 @@ val prepareWebView2Sdk = tasks.register("prepareWebView2Sdk") {
     }
 }
 
-val compileWindowsWebView2Bridge = tasks.register<Exec>("compileWindowsWebView2Bridge") {
-    description = "Compiles the Windows WebView2 native C++ bridge object for mingwX64."
-    dependsOn(prepareWebView2Sdk)
-    inputs.files(
-        windowsInteropDir.file("system_webview2.cpp"),
-        windowsInteropIncludeDir.file("system_webview2.h"),
-        windowsInteropIncludeDir.file("EventToken.h"),
-        webView2IncludeDir.map { it.file("WebView2.h") },
-    )
-    outputs.file(windowsBridgeObject)
-    doFirst {
-        windowsBridgeDir.get().asFile.mkdirs()
-        val dependencies = file("${System.getProperty("user.home")}/.konan/dependencies")
-        val sysroot = dependencies.listFiles()
-            ?.filter { it.isDirectory && it.name.startsWith("msys2-mingw-w64-x86_64-") }
-            ?.maxByOrNull(File::lastModified)
-            ?: throw GradleException("Kotlin/Native MinGW sysroot was not found under $dependencies")
-        commandLine(
-            "clang++", "--target=x86_64-pc-windows-gnu", "--sysroot=${sysroot.absolutePath}",
-            "-std=c++17", "-O2", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00",
-            "-I${windowsInteropIncludeDir.asFile.absolutePath}",
-            "-I${webView2IncludeDir.get().asFile.absolutePath}",
-            "-c", windowsInteropDir.file("system_webview2.cpp").asFile.absolutePath,
-            "-o", windowsBridgeObject.get().asFile.absolutePath,
+val compileWindowsWebView2BridgeUnits = windowsBridgeSources.zip(windowsBridgeObjects).map { (sourceName, objectFile) ->
+    val unitSuffix = sourceName
+        .removeSuffix(".cpp")
+        .split('_')
+        .joinToString("") { part -> part.replaceFirstChar(Char::uppercase) }
+    val sourceFile = windowsInteropDir.file(sourceName)
+    tasks.register<Exec>("compileWindowsWebView2Bridge$unitSuffix") {
+        description = "Compiles $sourceName for the Windows WebView2 mingwX64 bridge."
+        dependsOn(prepareWebView2Sdk)
+        inputs.files(
+            listOf(sourceFile) + windowsBridgeHeaders + listOf(webView2IncludeDir.map { it.file("WebView2.h") }),
         )
+        outputs.file(objectFile)
+        doFirst {
+            windowsBridgeDir.get().asFile.mkdirs()
+            val dependencies = file("${System.getProperty("user.home")}/.konan/dependencies")
+            val sysroot = dependencies.listFiles()
+                ?.filter { it.isDirectory && it.name.startsWith("msys2-mingw-w64-x86_64-") }
+                ?.maxByOrNull(File::lastModified)
+                ?: throw GradleException("Kotlin/Native MinGW sysroot was not found under $dependencies")
+            commandLine(
+                "clang++", "--target=x86_64-pc-windows-gnu", "--sysroot=${sysroot.absolutePath}",
+                "-std=c++17", "-O2", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00",
+                "-I${windowsInteropDir.asFile.absolutePath}",
+                "-I${windowsInteropIncludeDir.asFile.absolutePath}",
+                "-I${commonNativeIncludeDir.asFile.absolutePath}",
+                "-I${webView2IncludeDir.get().asFile.absolutePath}",
+                "-c", sourceFile.asFile.absolutePath,
+                "-o", objectFile.get().asFile.absolutePath,
+            )
+        }
     }
+}
+
+val compileWindowsWebView2Bridge = tasks.register("compileWindowsWebView2Bridge") {
+    description = "Compiles all Windows WebView2 native C++ bridge objects for mingwX64."
+    dependsOn(compileWindowsWebView2BridgeUnits)
 }
 
 val archiveWindowsWebView2Bridge = tasks.register<Exec>("archiveWindowsWebView2Bridge") {
     description = "Archives the Windows WebView2 native C++ bridge static library for mingwX64."
     dependsOn(compileWindowsWebView2Bridge)
-    inputs.file(windowsBridgeObject)
+    inputs.files(windowsBridgeObjects)
     outputs.file(windowsBridgeArchive)
     doFirst {
         windowsBridgeDir.get().asFile.mkdirs()
-        commandLine("llvm-ar", "rcs", windowsBridgeArchive.get().asFile.absolutePath, windowsBridgeObject.get().asFile.absolutePath)
+        val archiveFile = windowsBridgeArchive.get().asFile
+        archiveFile.delete()
+        commandLine(
+            listOf("llvm-ar", "rcs", archiveFile.absolutePath) +
+                windowsBridgeObjects.map { it.get().asFile.absolutePath },
+        )
     }
 }
 

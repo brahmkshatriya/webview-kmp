@@ -11,6 +11,20 @@ val serializationJsonVersion = providers.gradleProperty("serializationJsonVersio
 val metadataOnly = providers.gradleProperty("webviewMetadataOnly").map(String::toBoolean).orElse(false).get()
 val linuxInteropDir = layout.projectDirectory.dir("src/nativeInterop/linux")
 val linuxInteropIncludeDir = linuxInteropDir.dir("include")
+val commonNativeIncludeDir = rootProject.layout.projectDirectory.dir("webview-core/src/nativeInterop/common/include")
+val wpeBridgeSources = listOf(
+    "system_webview_wpe.cpp",
+    "wpe_webview_render.cpp",
+    "wpe_webview_navigation.cpp",
+    "wpe_webview_cookies.cpp",
+    "wpe_webview_input.cpp",
+)
+val wpeBridgeSourceFiles = wpeBridgeSources.map { linuxInteropDir.file(it) }
+val wpeBridgeHeaders = listOf(
+    linuxInteropDir.file("wpe_webview_internal.hpp"),
+    linuxInteropIncludeDir.file("system_webview_wpe.h"),
+    commonNativeIncludeDir.file("ktn_webview_bridge_common.hpp"),
+)
 val hostArchitecture = System.getProperty("os.arch").lowercase()
 val hostIsX64 = hostArchitecture == "amd64" || hostArchitecture == "x86_64"
 val hostIsArm64 = hostArchitecture == "aarch64" || hostArchitecture == "arm64"
@@ -20,20 +34,85 @@ val linuxArm64CrossToolchain =
         ?.filter { it.isDirectory && it.name.startsWith("aarch64-unknown-linux-gnu-gcc-") }
         ?.maxByOrNull(File::lastModified)
 val linuxX64BridgeDir = layout.buildDirectory.dir("native-bridge/linuxX64")
-val linuxX64BridgeObject = linuxX64BridgeDir.map { it.file("system_webview_wpe.o") }
+val linuxX64BridgeObjects = wpeBridgeSources.map { name ->
+    linuxX64BridgeDir.map { it.file(name.removeSuffix(".cpp") + ".o") }
+}
 val linuxX64BridgeArchive = linuxX64BridgeDir.map { it.file("libwebview-kmp-wpe.a") }
 val linuxArm64BridgeDir = layout.buildDirectory.dir("native-bridge/linuxArm64")
-val linuxArm64BridgeObject = linuxArm64BridgeDir.map { it.file("system_webview_wpe.o") }
+val linuxArm64BridgeObjects = wpeBridgeSources.map { name ->
+    linuxArm64BridgeDir.map { it.file(name.removeSuffix(".cpp") + ".o") }
+}
 val linuxArm64BridgeArchive = linuxArm64BridgeDir.map { it.file("libwebview-kmp-wpe.a") }
 val linuxArm64HeaderOverlay = linuxArm64BridgeDir.map { it.dir("include-overlay") }
 
+fun wpeCompileScript(
+    missingMessage: String,
+    outputDir: File,
+    withHeaderOverlay: Boolean = false,
+): String {
+    val header = """
+        set -euo pipefail
+        if [[ -z "${'$'}WEBVIEW_KMP_WPE_CXX" || -z "${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" ]]; then
+          echo "$missingMessage" >&2
+          exit 2
+        fi
+        extra_headers=()
+    """.trimIndent()
+    val overlaySetup = if (withHeaderOverlay) {
+        """
+            if [[ -n "${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY" ]]; then
+              rm -rf "${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY"
+              mkdir -p "${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY"
+              for directory in EGL GL KHR SDL3 xkbcommon; do
+                ln -s "/usr/include/${'$'}directory" "${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY/${'$'}directory"
+              done
+              extra_headers+=("-I${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY")
+            fi
+        """.trimIndent()
+    } else {
+        null
+    }
+    val pkgFlagsLine = """
+        read -r -a pkg_cflags <<< "$("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --cflags wpe-webkit-2.0)"
+    """.trimIndent()
+    val compileSteps = wpeBridgeSources.map { sourceName ->
+        val srcPath = linuxInteropDir.file(sourceName).asFile.absolutePath
+        val objPath = outputDir.resolve(sourceName.removeSuffix(".cpp") + ".o").absolutePath
+        """
+            "${'$'}WEBVIEW_KMP_WPE_CXX" -std=c++17 -O2 -fPIC -w \
+              "${'$'}{pkg_cflags[@]+"${'$'}{pkg_cflags[@]}"}" \
+              "${'$'}{extra_headers[@]+"${'$'}{extra_headers[@]}"}" \
+              -I"${linuxInteropDir.asFile.absolutePath}" \
+              -I"${linuxInteropIncludeDir.asFile.absolutePath}" \
+              -I"${commonNativeIncludeDir.asFile.absolutePath}" \
+              -c "$srcPath" \
+              -o "$objPath"
+        """.trimIndent()
+    }
+    return (listOfNotNull(header, overlaySetup, pkgFlagsLine) + compileSteps).joinToString("\n")
+}
+
+fun wpeArchiveScript(
+    missingMessage: String,
+    archiveFile: File,
+    objectFiles: List<File>,
+): String {
+    val quotedObjects = objectFiles.joinToString(" ") { "\"${it.absolutePath}\"" }
+    return """
+        set -euo pipefail
+        if [[ -z "${'$'}WEBVIEW_KMP_WPE_AR" ]]; then
+          echo "$missingMessage" >&2
+          exit 2
+        fi
+        rm -f "${archiveFile.absolutePath}"
+        "${'$'}WEBVIEW_KMP_WPE_AR" rcs "${archiveFile.absolutePath}" $quotedObjects
+    """.trimIndent()
+}
+
 val compileLinuxX64WpeBridge = tasks.register<Exec>("compileLinuxX64WpeBridge") {
-    description = "Compiles the Linux x86_64 WPE WebKit native C++ bridge object."
-    inputs.files(
-        linuxInteropDir.file("system_webview_wpe.cpp"),
-        linuxInteropIncludeDir.file("system_webview_wpe.h"),
-    )
-    outputs.file(linuxX64BridgeObject)
+    description = "Compiles the Linux x86_64 WPE WebKit native C++ bridge objects."
+    inputs.files(wpeBridgeSourceFiles + wpeBridgeHeaders)
+    outputs.files(linuxX64BridgeObjects)
     doFirst { linuxX64BridgeDir.get().asFile.mkdirs() }
     val compiler =
         providers.environmentVariable("WEBVIEW_KMP_LINUX_X64_CXX").orNull
@@ -46,25 +125,17 @@ val compileLinuxX64WpeBridge = tasks.register<Exec>("compileLinuxX64WpeBridge") 
     commandLine(
         "bash",
         "-lc",
-        """
-            set -euo pipefail
-            if [[ -z "${'$'}WEBVIEW_KMP_WPE_CXX" || -z "${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" ]]; then
-              echo "linuxX64 WPE requires an x86_64 Linux host, or WEBVIEW_KMP_LINUX_X64_CXX and WEBVIEW_KMP_LINUX_X64_PKG_CONFIG for a configured cross-toolchain." >&2
-              exit 2
-            fi
-            "${'$'}WEBVIEW_KMP_WPE_CXX" -std=c++17 -O2 -fPIC -w \
-              $("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --cflags wpe-webkit-2.0) \
-              -I${linuxInteropIncludeDir.asFile.absolutePath} \
-              -c ${linuxInteropDir.file("system_webview_wpe.cpp").asFile.absolutePath} \
-              -o ${linuxX64BridgeObject.get().asFile.absolutePath}
-        """.trimIndent(),
+        wpeCompileScript(
+            missingMessage = "linuxX64 WPE requires an x86_64 Linux host, or WEBVIEW_KMP_LINUX_X64_CXX and WEBVIEW_KMP_LINUX_X64_PKG_CONFIG for a configured cross-toolchain.",
+            outputDir = linuxX64BridgeDir.get().asFile,
+        ),
     )
 }
 
 val archiveLinuxX64WpeBridge = tasks.register<Exec>("archiveLinuxX64WpeBridge") {
     description = "Archives the Linux x86_64 WPE WebKit native C++ bridge static library."
     dependsOn(compileLinuxX64WpeBridge)
-    inputs.file(linuxX64BridgeObject)
+    inputs.files(linuxX64BridgeObjects)
     outputs.file(linuxX64BridgeArchive)
     doFirst { linuxX64BridgeDir.get().asFile.mkdirs() }
     val archiver =
@@ -74,26 +145,18 @@ val archiveLinuxX64WpeBridge = tasks.register<Exec>("archiveLinuxX64WpeBridge") 
     commandLine(
         "bash",
         "-lc",
-        """
-            set -euo pipefail
-            if [[ -z "${'$'}WEBVIEW_KMP_WPE_AR" ]]; then
-              echo "linuxX64 WPE requires WEBVIEW_KMP_LINUX_X64_AR when cross-compiling." >&2
-              exit 2
-            fi
-            "${'$'}WEBVIEW_KMP_WPE_AR" rcs \
-              ${linuxX64BridgeArchive.get().asFile.absolutePath} \
-              ${linuxX64BridgeObject.get().asFile.absolutePath}
-        """.trimIndent(),
+        wpeArchiveScript(
+            missingMessage = "linuxX64 WPE requires WEBVIEW_KMP_LINUX_X64_AR when cross-compiling.",
+            archiveFile = linuxX64BridgeArchive.get().asFile,
+            objectFiles = linuxX64BridgeObjects.map { it.get().asFile },
+        ),
     )
 }
 
 val compileLinuxArm64WpeBridge = tasks.register<Exec>("compileLinuxArm64WpeBridge") {
-    description = "Compiles the Linux arm64 WPE WebKit native C++ bridge object."
-    inputs.files(
-        linuxInteropDir.file("system_webview_wpe.cpp"),
-        linuxInteropIncludeDir.file("system_webview_wpe.h"),
-    )
-    outputs.file(linuxArm64BridgeObject)
+    description = "Compiles the Linux arm64 WPE WebKit native C++ bridge objects."
+    inputs.files(wpeBridgeSourceFiles + wpeBridgeHeaders)
+    outputs.files(linuxArm64BridgeObjects)
     doFirst { linuxArm64BridgeDir.get().asFile.mkdirs() }
     val compilerOverride = providers.environmentVariable("WEBVIEW_KMP_LINUX_ARM64_CXX").orNull
     val pkgConfigOverride = providers.environmentVariable("WEBVIEW_KMP_LINUX_ARM64_PKG_CONFIG").orNull
@@ -118,35 +181,18 @@ val compileLinuxArm64WpeBridge = tasks.register<Exec>("compileLinuxArm64WpeBridg
     commandLine(
         "bash",
         "-lc",
-        """
-            set -euo pipefail
-            if [[ -z "${'$'}WEBVIEW_KMP_WPE_CXX" || -z "${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" ]]; then
-              echo "linuxArm64 WPE requires an ARM64 Linux host, or WEBVIEW_KMP_LINUX_ARM64_CXX and WEBVIEW_KMP_LINUX_ARM64_PKG_CONFIG for a configured cross-toolchain." >&2
-              exit 2
-            fi
-            extra_headers=()
-            if [[ -n "${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY" ]]; then
-              rm -rf "${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY"
-              mkdir -p "${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY"
-              for directory in EGL GL KHR SDL3 xkbcommon; do
-                ln -s "/usr/include/${'$'}directory" "${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY/${'$'}directory"
-              done
-              extra_headers+=("-I${'$'}WEBVIEW_KMP_WPE_HEADER_OVERLAY")
-            fi
-            "${'$'}WEBVIEW_KMP_WPE_CXX" -std=c++17 -O2 -fPIC -w \
-              $("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --cflags wpe-webkit-2.0) \
-              "${'$'}{extra_headers[@]}" \
-              -I${linuxInteropIncludeDir.asFile.absolutePath} \
-              -c ${linuxInteropDir.file("system_webview_wpe.cpp").asFile.absolutePath} \
-              -o ${linuxArm64BridgeObject.get().asFile.absolutePath}
-        """.trimIndent(),
+        wpeCompileScript(
+            missingMessage = "linuxArm64 WPE requires an ARM64 Linux host, or WEBVIEW_KMP_LINUX_ARM64_CXX and WEBVIEW_KMP_LINUX_ARM64_PKG_CONFIG for a configured cross-toolchain.",
+            outputDir = linuxArm64BridgeDir.get().asFile,
+            withHeaderOverlay = true,
+        ),
     )
 }
 
 val archiveLinuxArm64WpeBridge = tasks.register<Exec>("archiveLinuxArm64WpeBridge") {
     description = "Archives the Linux arm64 WPE WebKit native C++ bridge static library."
     dependsOn(compileLinuxArm64WpeBridge)
-    inputs.file(linuxArm64BridgeObject)
+    inputs.files(linuxArm64BridgeObjects)
     outputs.file(linuxArm64BridgeArchive)
     doFirst { linuxArm64BridgeDir.get().asFile.mkdirs() }
     val archiver =
@@ -163,16 +209,11 @@ val archiveLinuxArm64WpeBridge = tasks.register<Exec>("archiveLinuxArm64WpeBridg
     commandLine(
         "bash",
         "-lc",
-        """
-            set -euo pipefail
-            if [[ -z "${'$'}WEBVIEW_KMP_WPE_AR" ]]; then
-              echo "linuxArm64 WPE requires WEBVIEW_KMP_LINUX_ARM64_AR when cross-compiling." >&2
-              exit 2
-            fi
-            "${'$'}WEBVIEW_KMP_WPE_AR" rcs \
-              ${linuxArm64BridgeArchive.get().asFile.absolutePath} \
-              ${linuxArm64BridgeObject.get().asFile.absolutePath}
-        """.trimIndent(),
+        wpeArchiveScript(
+            missingMessage = "linuxArm64 WPE requires WEBVIEW_KMP_LINUX_ARM64_AR when cross-compiling.",
+            archiveFile = linuxArm64BridgeArchive.get().asFile,
+            objectFiles = linuxArm64BridgeObjects.map { it.get().asFile },
+        ),
     )
 }
 
