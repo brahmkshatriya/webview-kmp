@@ -5,6 +5,7 @@ import org.gradle.api.publish.maven.MavenPublication
 import org.gradle.api.tasks.Copy
 import org.gradle.api.tasks.Exec
 import java.net.URI
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 plugins {
@@ -41,6 +42,9 @@ val windowsBridgeHeaders = listOf(
 val windowsBridgeObjects = windowsBridgeSources.map { sourceName ->
     windowsBridgeDir.map { it.file(sourceName.removeSuffix(".cpp") + ".o") }
 }
+val embeddedWebView2LoaderSource = windowsBridgeDir.map { it.file("embedded_webview2_loader.cpp") }
+val embeddedWebView2LoaderObject = windowsBridgeDir.map { it.file("embedded_webview2_loader.o") }
+val allWindowsBridgeObjects = windowsBridgeObjects + listOf(embeddedWebView2LoaderObject)
 val windowsBridgeArchive = windowsBridgeDir.map { it.file("libktnative-webview2.a") }
 
 val prepareWebView2Sdk = tasks.register("prepareWebView2Sdk") {
@@ -78,6 +82,47 @@ val prepareWebView2Sdk = tasks.register("prepareWebView2Sdk") {
     }
 }
 
+val generateEmbeddedWebView2Loader = tasks.register("generateEmbeddedWebView2Loader") {
+    description = "Generates a C++ translation unit embedding WebView2Loader.dll for automatic extraction."
+    dependsOn(prepareWebView2Sdk)
+    inputs.file(webView2LoaderDll)
+    inputs.property("webView2SdkVersion", webView2SdkVersion)
+    outputs.file(embeddedWebView2LoaderSource)
+    doLast {
+        val bytes = webView2LoaderDll.get().asFile.readBytes()
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val hashPrefix = digest.take(6).joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
+        val tag = "$webView2SdkVersion-$hashPrefix"
+        val out = embeddedWebView2LoaderSource.get().asFile
+        out.parentFile.mkdirs()
+        out.bufferedWriter().use { writer ->
+            writer.appendLine("#include <cstddef>")
+            writer.appendLine("#include <cstdint>")
+            writer.appendLine()
+            writer.appendLine("namespace ktn::webview2 {")
+            writer.appendLine("extern const wchar_t kEmbeddedWebView2LoaderTag[] = L\"$tag\";")
+            writer.appendLine("extern const std::uint8_t kEmbeddedWebView2LoaderBytes[] = {")
+            val hexChars = "0123456789abcdef"
+            val line = StringBuilder(96)
+            for (index in bytes.indices) {
+                if (index % 16 == 0) line.append("    ")
+                val value = bytes[index].toInt() and 0xff
+                line.append("0x").append(hexChars[value ushr 4]).append(hexChars[value and 0x0f])
+                if (index + 1 < bytes.size) line.append(',')
+                if (index % 16 == 15 || index + 1 == bytes.size) {
+                    writer.appendLine(line)
+                    line.setLength(0)
+                } else {
+                    line.append(' ')
+                }
+            }
+            writer.appendLine("};")
+            writer.appendLine("extern const std::size_t kEmbeddedWebView2LoaderSize = ${bytes.size}u;")
+            writer.appendLine("} // namespace ktn::webview2")
+        }
+    }
+}
+
 val compileWindowsWebView2BridgeUnits = windowsBridgeSources.zip(windowsBridgeObjects).map { (sourceName, objectFile) ->
     val unitSuffix = sourceName
         .removeSuffix(".cpp")
@@ -101,6 +146,7 @@ val compileWindowsWebView2BridgeUnits = windowsBridgeSources.zip(windowsBridgeOb
             commandLine(
                 "clang++", "--target=x86_64-pc-windows-gnu", "--sysroot=${sysroot.absolutePath}",
                 "-std=c++17", "-O2", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00",
+                "-DKTN_WEBVIEW2_EMBEDDED_LOADER",
                 "-I${windowsInteropDir.asFile.absolutePath}",
                 "-I${windowsInteropIncludeDir.asFile.absolutePath}",
                 "-I${commonNativeIncludeDir.asFile.absolutePath}",
@@ -112,15 +158,36 @@ val compileWindowsWebView2BridgeUnits = windowsBridgeSources.zip(windowsBridgeOb
     }
 }
 
+val compileEmbeddedWebView2Loader = tasks.register<Exec>("compileEmbeddedWebView2Loader") {
+    description = "Compiles the embedded WebView2Loader.dll bytes object for mingwX64."
+    dependsOn(generateEmbeddedWebView2Loader)
+    inputs.file(embeddedWebView2LoaderSource)
+    outputs.file(embeddedWebView2LoaderObject)
+    doFirst {
+        windowsBridgeDir.get().asFile.mkdirs()
+        val dependencies = file("${System.getProperty("user.home")}/.konan/dependencies")
+        val sysroot = dependencies.listFiles()
+            ?.filter { it.isDirectory && it.name.startsWith("msys2-mingw-w64-x86_64-") }
+            ?.maxByOrNull(File::lastModified)
+            ?: throw GradleException("Kotlin/Native MinGW sysroot was not found under $dependencies")
+        commandLine(
+            "clang++", "--target=x86_64-pc-windows-gnu", "--sysroot=${sysroot.absolutePath}",
+            "-std=c++17", "-O2",
+            "-c", embeddedWebView2LoaderSource.get().asFile.absolutePath,
+            "-o", embeddedWebView2LoaderObject.get().asFile.absolutePath,
+        )
+    }
+}
+
 val compileWindowsWebView2Bridge = tasks.register("compileWindowsWebView2Bridge") {
     description = "Compiles all Windows WebView2 native C++ bridge objects for mingwX64."
-    dependsOn(compileWindowsWebView2BridgeUnits)
+    dependsOn(compileWindowsWebView2BridgeUnits, compileEmbeddedWebView2Loader)
 }
 
 val archiveWindowsWebView2Bridge = tasks.register<Exec>("archiveWindowsWebView2Bridge") {
     description = "Archives the Windows WebView2 native C++ bridge static library for mingwX64."
     dependsOn(compileWindowsWebView2Bridge)
-    inputs.files(windowsBridgeObjects)
+    inputs.files(allWindowsBridgeObjects)
     outputs.file(windowsBridgeArchive)
     doFirst {
         windowsBridgeDir.get().asFile.mkdirs()
@@ -128,7 +195,7 @@ val archiveWindowsWebView2Bridge = tasks.register<Exec>("archiveWindowsWebView2B
         archiveFile.delete()
         commandLine(
             listOf("llvm-ar", "rcs", archiveFile.absolutePath) +
-                windowsBridgeObjects.map { it.get().asFile.absolutePath },
+                allWindowsBridgeObjects.map { it.get().asFile.absolutePath },
         )
     }
 }

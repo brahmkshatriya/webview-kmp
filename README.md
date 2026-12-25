@@ -319,7 +319,7 @@ Chromium/Firefox backends use webview-kmp-owned profiles and do not reuse or mod
 
 Windows uses the installed Edge WebView2 Runtime.
 
-Your final app also needs `WebView2Loader.dll` next to the executable. The Windows Maven artifact publishes the loader with the `webview2-loader` classifier.
+The lightweight `WebView2Loader.dll` shim is embedded inside `webview-windows` and extracted automatically on demand if no copy is placed beside the executable. The Windows Maven artifact also publishes the standalone loader under the `webview2-loader` classifier if you prefer to bundle it beside your binary directly.
 
 When building this repository, this helper copies the loader and license into one directory:
 

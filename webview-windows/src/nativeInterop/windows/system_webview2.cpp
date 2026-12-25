@@ -1,7 +1,16 @@
 #include "webview2_internal.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cwchar>
+
+#ifdef KTN_WEBVIEW2_EMBEDDED_LOADER
+namespace ktn::webview2 {
+extern const wchar_t kEmbeddedWebView2LoaderTag[];
+extern const std::uint8_t kEmbeddedWebView2LoaderBytes[];
+extern const std::size_t kEmbeddedWebView2LoaderSize;
+} // namespace ktn::webview2
+#endif
 
 namespace {
 
@@ -16,6 +25,112 @@ std::wstring local_app_data_dir() {
     if (size == 0 || size >= MAX_PATH) return {};
     return std::wstring(buffer, size);
 }
+
+#ifdef KTN_WEBVIEW2_EMBEDDED_LOADER
+std::wstring embedded_loader_base_dir() {
+    std::wstring base = local_app_data_dir();
+    if (!base.empty()) return base;
+    wchar_t temp[MAX_PATH]{};
+    const DWORD length = GetTempPathW(MAX_PATH, temp);
+    if (length == 0 || length >= MAX_PATH) return {};
+    std::wstring result(temp, length);
+    while (!result.empty() && (result.back() == L'\\' || result.back() == L'/')) {
+        result.pop_back();
+    }
+    return result;
+}
+
+bool write_all_bytes(HANDLE file, const std::uint8_t *bytes, std::size_t size) {
+    std::size_t written_total = 0;
+    while (written_total < size) {
+        const std::size_t remaining = size - written_total;
+        const DWORD chunk = remaining > 0x40000000u
+            ? 0x40000000u
+            : static_cast<DWORD>(remaining);
+        DWORD written = 0;
+        if (!WriteFile(file, bytes + written_total, chunk, &written, nullptr) || written == 0) {
+            return false;
+        }
+        written_total += written;
+    }
+    return true;
+}
+
+struct SrwLockGuard {
+    SRWLOCK &lock;
+    explicit SrwLockGuard(SRWLOCK &value) : lock(value) { AcquireSRWLockExclusive(&lock); }
+    ~SrwLockGuard() { ReleaseSRWLockExclusive(&lock); }
+};
+
+HMODULE extract_and_load_embedded_webview2_loader() {
+    static SRWLOCK extract_lock = SRWLOCK_INIT;
+    SrwLockGuard guard(extract_lock);
+
+    const std::wstring base = embedded_loader_base_dir();
+    if (base.empty()) return nullptr;
+
+    std::wstring dir = base + L"\\WebViewKmp";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    dir += L"\\Runtime";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    dir += L"\\";
+    dir += ktn::webview2::kEmbeddedWebView2LoaderTag;
+    CreateDirectoryW(dir.c_str(), nullptr);
+
+    const std::wstring target = dir + L"\\WebView2Loader.dll";
+    WIN32_FILE_ATTRIBUTE_DATA attrs{};
+    if (GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &attrs) &&
+        !(attrs.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        const std::uint64_t existing_size =
+            (static_cast<std::uint64_t>(attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
+        if (existing_size == ktn::webview2::kEmbeddedWebView2LoaderSize) {
+            if (HMODULE loaded = LoadLibraryW(target.c_str())) return loaded;
+        }
+    }
+
+    static std::atomic<unsigned long> temp_serial{0};
+    const std::wstring temp_path =
+        target + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+        std::to_wstring(++temp_serial) + L".tmp";
+    HANDLE file = CreateFileW(
+        temp_path.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+
+    const bool ok = write_all_bytes(
+        file,
+        ktn::webview2::kEmbeddedWebView2LoaderBytes,
+        ktn::webview2::kEmbeddedWebView2LoaderSize
+    );
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(temp_path.c_str());
+        return nullptr;
+    }
+
+    if (!MoveFileExW(temp_path.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        // Another process may have extracted the same content-addressed DLL concurrently.
+        if (HMODULE loaded = LoadLibraryW(target.c_str())) {
+            DeleteFileW(temp_path.c_str());
+            return loaded;
+        }
+        if (!MoveFileExW(
+                temp_path.c_str(),
+                target.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(temp_path.c_str());
+            return nullptr;
+        }
+    }
+    return LoadLibraryW(target.c_str());
+}
+#endif
 
 void delete_subdirectory_shell(const std::wstring &child) {
     // WebView2 profile contents can be nested deeply. Defer recursive cleanup
@@ -138,7 +253,12 @@ HMODULE load_webview2_loader() {
             }
         }
     }
-    return LoadLibraryW(L"WebView2Loader.dll");
+    if (HMODULE loaded = LoadLibraryW(L"WebView2Loader.dll")) return loaded;
+#ifdef KTN_WEBVIEW2_EMBEDDED_LOADER
+    return extract_and_load_embedded_webview2_loader();
+#else
+    return nullptr;
+#endif
 }
 
 void fail_operation(const std::shared_ptr<State> &state, const char *name, HRESULT result) {
