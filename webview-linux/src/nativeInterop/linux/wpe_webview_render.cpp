@@ -1,5 +1,10 @@
 #include "wpe_webview_internal.hpp"
 
+#ifndef KTN_WPE_PIXEL_ONLY
+#include <poll.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -95,6 +100,220 @@ void step_view(KtnWpeWebView *view, int width, int height, float device_scale) {
 }
 
 #ifndef KTN_WPE_PIXEL_ONLY
+constexpr guint64 kDrmFormatModInvalid = 0x00ffffffffffffffULL;
+
+void clear_gl_errors() {
+    while (glGetError() != GL_NO_ERROR) {}
+}
+
+void wait_for_rendering_fence(EGLDisplay egl_display, WPEBuffer *buffer) {
+    if (!wpe_buffer_take_rendering_fence || !buffer) return;
+    const int fence_fd = wpe_buffer_take_rendering_fence(buffer);
+    if (fence_fd < 0) return;
+
+    auto create_sync = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(
+        eglGetProcAddress("eglCreateSyncKHR")
+    );
+    auto wait_sync = reinterpret_cast<PFNEGLWAITSYNCKHRPROC>(
+        eglGetProcAddress("eglWaitSyncKHR")
+    );
+    auto destroy_sync = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(
+        eglGetProcAddress("eglDestroySyncKHR")
+    );
+    if (
+        egl_display != EGL_NO_DISPLAY &&
+        create_sync &&
+        wait_sync &&
+        destroy_sync &&
+        ktn::wpe::has_egl_extension(egl_display, "EGL_ANDROID_native_fence_sync")
+    ) {
+        const EGLint sync_attribs[] = {
+            EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+            fence_fd,
+            EGL_NONE,
+        };
+        EGLSyncKHR sync = create_sync(egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, sync_attribs);
+        if (sync != EGL_NO_SYNC_KHR) {
+            wait_sync(egl_display, sync, 0);
+            destroy_sync(egl_display, sync);
+            return;
+        }
+    }
+
+    struct pollfd pfd = {fence_fd, POLLIN, 0};
+    poll(&pfd, 1, 1000);
+    close(fence_fd);
+}
+
+bool bind_texture_to_read_framebuffer(KtnWpeWebView *view) {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, view->framebuffer);
+    glFramebufferTexture2D(
+        GL_READ_FRAMEBUFFER,
+        GL_COLOR_ATTACHMENT0,
+        GL_TEXTURE_2D,
+        view->texture,
+        0
+    );
+    return glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+}
+
+bool import_dmabuf_to_texture(KtnWpeWebView *view) {
+    if (!view || !view->buffer || !ktn::wpe::is_dma_buf_buffer(view->buffer)) return false;
+    if (
+        !wpe_buffer_dma_buf_get_format ||
+        !wpe_buffer_dma_buf_get_n_planes ||
+        !wpe_buffer_dma_buf_get_fd ||
+        !wpe_buffer_dma_buf_get_offset ||
+        !wpe_buffer_dma_buf_get_stride ||
+        !wpe_buffer_dma_buf_get_modifier
+    ) {
+        return false;
+    }
+
+    const EGLDisplay egl_display = eglGetCurrentDisplay();
+    if (!ktn::wpe::supports_dmabuf_egl_import(egl_display)) return false;
+
+    auto create_image = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+        eglGetProcAddress("eglCreateImageKHR")
+    );
+    auto destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+        eglGetProcAddress("eglDestroyImageKHR")
+    );
+    auto target_texture = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+        eglGetProcAddress("glEGLImageTargetTexture2DOES")
+    );
+    if (!create_image || !destroy_image || !target_texture) return false;
+
+    auto *dmabuf = reinterpret_cast<WPEBufferDMABuf *>(view->buffer);
+    const int width = wpe_buffer_get_width(view->buffer);
+    const int height = wpe_buffer_get_height(view->buffer);
+    const guint32 fourcc = wpe_buffer_dma_buf_get_format(dmabuf);
+    const guint32 n_planes = wpe_buffer_dma_buf_get_n_planes(dmabuf);
+    const guint64 modifier = wpe_buffer_dma_buf_get_modifier(dmabuf);
+    if (width <= 0 || height <= 0 || n_planes == 0 || n_planes > 4) return false;
+
+    static const EGLint kFdAttr[4] = {
+        EGL_DMA_BUF_PLANE0_FD_EXT,
+        EGL_DMA_BUF_PLANE1_FD_EXT,
+        EGL_DMA_BUF_PLANE2_FD_EXT,
+        EGL_DMA_BUF_PLANE3_FD_EXT,
+    };
+    static const EGLint kOffsetAttr[4] = {
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE2_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE3_OFFSET_EXT,
+    };
+    static const EGLint kPitchAttr[4] = {
+        EGL_DMA_BUF_PLANE0_PITCH_EXT,
+        EGL_DMA_BUF_PLANE1_PITCH_EXT,
+        EGL_DMA_BUF_PLANE2_PITCH_EXT,
+        EGL_DMA_BUF_PLANE3_PITCH_EXT,
+    };
+    static const EGLint kModLoAttr[4] = {
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+    };
+    static const EGLint kModHiAttr[4] = {
+        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+        EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+        EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+    };
+
+    const bool pass_modifier =
+        modifier != kDrmFormatModInvalid &&
+        ktn::wpe::has_egl_extension(egl_display, "EGL_EXT_image_dma_buf_import_modifiers");
+    EGLint attribs[6 + 4 * 10 + 1];
+    int count = 0;
+    attribs[count++] = EGL_WIDTH;
+    attribs[count++] = width;
+    attribs[count++] = EGL_HEIGHT;
+    attribs[count++] = height;
+    attribs[count++] = EGL_LINUX_DRM_FOURCC_EXT;
+    attribs[count++] = static_cast<EGLint>(fourcc);
+    for (guint32 plane = 0; plane < n_planes; ++plane) {
+        const int fd = wpe_buffer_dma_buf_get_fd(dmabuf, plane);
+        if (fd < 0) return false;
+        attribs[count++] = kFdAttr[plane];
+        attribs[count++] = fd;
+        attribs[count++] = kOffsetAttr[plane];
+        attribs[count++] = static_cast<EGLint>(wpe_buffer_dma_buf_get_offset(dmabuf, plane));
+        attribs[count++] = kPitchAttr[plane];
+        attribs[count++] = static_cast<EGLint>(wpe_buffer_dma_buf_get_stride(dmabuf, plane));
+        if (pass_modifier) {
+            attribs[count++] = kModLoAttr[plane];
+            attribs[count++] = static_cast<EGLint>(modifier & 0xffffffffu);
+            attribs[count++] = kModHiAttr[plane];
+            attribs[count++] = static_cast<EGLint>(modifier >> 32);
+        }
+    }
+    attribs[count++] = EGL_NONE;
+
+    wait_for_rendering_fence(egl_display, view->buffer);
+    EGLImageKHR image = create_image(
+        egl_display,
+        EGL_NO_CONTEXT,
+        EGL_LINUX_DMA_BUF_EXT,
+        nullptr,
+        attribs
+    );
+    if (image == EGL_NO_IMAGE_KHR) {
+        if (view->debug) {
+            std::fprintf(
+                stderr,
+                "webview-kmp WPE: eglCreateImageKHR DMA-BUF import failed (EGL error %#x)\n",
+                eglGetError()
+            );
+        }
+        return false;
+    }
+
+    clear_gl_errors();
+    glBindTexture(GL_TEXTURE_2D, view->texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    target_texture(GL_TEXTURE_2D, image);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    const bool fbo_ok = bind_texture_to_read_framebuffer(view);
+    const GLenum gl_error = glGetError();
+    if (!fbo_ok || gl_error != GL_NO_ERROR) {
+        if (view->debug) {
+            std::fprintf(
+                stderr,
+                "webview-kmp WPE: EGLImage GL texture/FBO bind failed (fbo=%d gl=%#x)\n",
+                fbo_ok ? 1 : 0,
+                gl_error
+            );
+        }
+        destroy_image(egl_display, image);
+        return false;
+    }
+
+    ktn::wpe::destroy_egl_image(view);
+    view->egl_display = egl_display;
+    view->egl_image = image;
+    view->texture_width = width;
+    view->texture_height = height;
+    view->texture_ready = true;
+    if (view->debug && !view->reported_upload_path) {
+        std::fprintf(
+            stderr,
+            "webview-kmp WPE: using zero-copy EGLImage DMA-BUF import (%dx%d, planes=%u)\n",
+            width,
+            height,
+            n_planes
+        );
+        view->reported_upload_path = true;
+    }
+    return true;
+}
+
 SDL_SystemCursor cursor_type_from_name(const char *name) {
     if (!std::strcmp(name, "pointer")) return SDL_SYSTEM_CURSOR_POINTER;
     if (!std::strcmp(name, "text") || !std::strcmp(name, "vertical-text")) {
@@ -134,11 +353,18 @@ SDL_SystemCursor cursor_type_from_name(const char *name) {
 bool import_buffer_to_texture(KtnWpeWebView *view) {
     if (!view) return false;
     if (view->texture_ready) return true;
+    if (import_dmabuf_to_texture(view)) return true;
 
     ImportedPixels imported;
     if (!import_buffer_pixels(view, imported)) return false;
 
+    ktn::wpe::destroy_egl_image(view);
+    clear_gl_errors();
     glBindTexture(GL_TEXTURE_2D, view->texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(imported.stride / 4));
     glTexImage2D(
@@ -154,15 +380,7 @@ bool import_buffer_to_texture(KtnWpeWebView *view) {
     );
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     glBindTexture(GL_TEXTURE_2D, 0);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, view->framebuffer);
-    glFramebufferTexture2D(
-        GL_READ_FRAMEBUFFER,
-        GL_COLOR_ATTACHMENT0,
-        GL_TEXTURE_2D,
-        view->texture,
-        0
-    );
-    if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    if (!bind_texture_to_read_framebuffer(view)) {
         ktn::wpe::set_error(view, "Could not create the WPE source framebuffer");
         return false;
     }
@@ -181,6 +399,15 @@ bool import_buffer_to_texture(KtnWpeWebView *view) {
     view->texture_width = imported.width;
     view->texture_height = imported.height;
     view->texture_ready = true;
+    if (view->debug && !view->reported_upload_path) {
+        std::fprintf(
+            stderr,
+            "webview-kmp WPE: using pixel buffer upload (%dx%d)\n",
+            imported.width,
+            imported.height
+        );
+        view->reported_upload_path = true;
+    }
     return true;
 }
 #endif
@@ -202,9 +429,9 @@ void on_buffer_rendered(WPEView *, WPEBuffer *buffer, void *data) {
     const int image_height = wpe_buffer_get_height(buffer);
     if (!view->reported_buffer) {
         if (view->debug) {
-            const char *kind = WPE_IS_BUFFER_DMA_BUF(buffer)
+            const char *kind = ktn::wpe::is_dma_buf_buffer(buffer)
                 ? "DMA-BUF"
-                : (WPE_IS_BUFFER_SHM(buffer) ? "shared-memory" : "unknown");
+                : (ktn::wpe::is_shm_buffer(buffer) ? "shared-memory" : "unknown");
             std::fprintf(
                 stderr,
                 "webview-kmp WPE: received %s buffer %dx%d\n",
@@ -244,6 +471,56 @@ void on_buffer_released(WPEView *, WPEBuffer *buffer, void *data) {
 }
 
 #ifndef KTN_WPE_PIXEL_ONLY
+bool has_egl_extension(EGLDisplay display, const char *extension) {
+    if (display == EGL_NO_DISPLAY || !extension || !extension[0]) return false;
+    const char *extensions = eglQueryString(display, EGL_EXTENSIONS);
+    if (!extensions) return false;
+    const std::size_t ext_len = std::strlen(extension);
+    const char *cursor = extensions;
+    while ((cursor = std::strstr(cursor, extension)) != nullptr) {
+        const bool start_ok = cursor == extensions || cursor[-1] == ' ';
+        const char end_ch = cursor[ext_len];
+        const bool end_ok = end_ch == '\0' || end_ch == ' ';
+        if (start_ok && end_ok) return true;
+        cursor += ext_len;
+    }
+    return false;
+}
+
+bool has_gl_extension(const char *extension) {
+    if (!extension || !extension[0]) return false;
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    for (GLint index = 0; index < count; ++index) {
+        const auto *name = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, index));
+        if (name && std::strcmp(name, extension) == 0) return true;
+    }
+    return false;
+}
+
+bool supports_dmabuf_egl_import(EGLDisplay display) {
+    if (display == EGL_NO_DISPLAY) return false;
+    if (!has_egl_extension(display, "EGL_EXT_image_dma_buf_import")) return false;
+    if (!has_gl_extension("GL_OES_EGL_image")) return false;
+    return eglGetProcAddress("eglCreateImageKHR") != nullptr &&
+        eglGetProcAddress("eglDestroyImageKHR") != nullptr &&
+        eglGetProcAddress("glEGLImageTargetTexture2DOES") != nullptr;
+}
+
+void destroy_egl_image(KtnWpeWebView *view) {
+    if (!view || view->egl_image == EGL_NO_IMAGE_KHR) return;
+    const EGLDisplay display = view->egl_display != EGL_NO_DISPLAY
+        ? view->egl_display
+        : eglGetCurrentDisplay();
+    auto destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+        eglGetProcAddress("eglDestroyImageKHR")
+    );
+    if (display != EGL_NO_DISPLAY && destroy_image) {
+        destroy_image(display, view->egl_image);
+    }
+    view->egl_image = EGL_NO_IMAGE_KHR;
+}
+
 SDL_Cursor *system_cursor(SDL_SystemCursor type) {
     static SDL_Cursor *cursors[SDL_SYSTEM_CURSOR_COUNT] = {};
     if (!cursors[type]) cursors[type] = SDL_CreateSystemCursor(type);

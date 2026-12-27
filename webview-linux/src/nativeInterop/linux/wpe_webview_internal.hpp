@@ -18,6 +18,10 @@
 #include <SDL3/SDL.h>
 #endif
 
+#ifndef G_DISABLE_CAST_CHECKS
+#define G_DISABLE_CAST_CHECKS
+#endif
+
 #include <gio/gio.h>
 #include <glib-object.h>
 #include <glib.h>
@@ -27,6 +31,8 @@
 #include <wpe/WPEBufferSHM.h>
 #include <wpe/WPEEvent.h>
 #include <wpe/webkit.h>
+
+#include "wpe_dynamic_api.hpp"
 
 #include <string>
 #include <utility>
@@ -43,12 +49,15 @@ struct KtnWpeWebView {
     void *message_user_data = nullptr;
     WPEBuffer *buffer = nullptr;
 #ifndef KTN_WPE_PIXEL_ONLY
+    EGLDisplay egl_display = EGL_NO_DISPLAY;
+    EGLImageKHR egl_image = EGL_NO_IMAGE_KHR;
     GLuint texture = 0;
     GLuint framebuffer = 0;
     int texture_width = 0;
     int texture_height = 0;
     SDL_Cursor *custom_cursor = nullptr;
     bool texture_ready = false;
+    bool reported_upload_path = false;
 #endif
     bool pixels_dirty = false;
     int last_pixel_width = 0;
@@ -100,6 +109,9 @@ void on_script_message(
 );
 
 #ifndef KTN_WPE_PIXEL_ONLY
+bool has_egl_extension(EGLDisplay display, const char *extension);
+bool supports_dmabuf_egl_import(EGLDisplay display);
+void destroy_egl_image(KtnWpeWebView *view);
 SDL_Cursor *system_cursor(SDL_SystemCursor type);
 void set_cursor_from_name(WPEView *wpe_view, const char *name);
 void set_cursor_from_bytes(

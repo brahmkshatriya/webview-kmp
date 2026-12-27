@@ -4,6 +4,26 @@
 
 namespace {
 
+WPEDRMDevice *no_drm_device(WPEDisplay *) {
+    return nullptr;
+}
+
+WPEBufferFormats *no_buffer_formats(WPEDisplay *) {
+    return nullptr;
+}
+
+gpointer no_egl_display(WPEDisplay *, GError **) {
+    return nullptr;
+}
+
+void force_shm_display(WPEDisplay *display) {
+    if (!display) return;
+    WPEDisplayClass *display_class = WPE_DISPLAY_GET_CLASS(display);
+    display_class->get_drm_device = no_drm_device;
+    display_class->get_preferred_buffer_formats = no_buffer_formats;
+    display_class->get_egl_display = no_egl_display;
+}
+
 #ifndef KTN_WPE_PIXEL_ONLY
 const char *current_drm_device(EGLDisplay display) {
     auto query_display = reinterpret_cast<PFNEGLQUERYDISPLAYATTRIBEXTPROC>(
@@ -24,18 +44,6 @@ const char *current_drm_device(EGLDisplay display) {
     const char *primary_node = query_device(device, EGL_DRM_DEVICE_FILE_EXT);
     return primary_node && primary_node[0] ? primary_node : nullptr;
 }
-#else
-WPEDRMDevice *no_drm_device(WPEDisplay *) {
-    return nullptr;
-}
-
-WPEBufferFormats *no_buffer_formats(WPEDisplay *) {
-    return nullptr;
-}
-
-gpointer no_egl_display(WPEDisplay *, GError **) {
-    return nullptr;
-}
 #endif
 
 bool init_display(KtnWpeWebView *view) {
@@ -46,21 +54,27 @@ bool init_display(KtnWpeWebView *view) {
         ktn::wpe::set_error(view, "WPE WebKit requires an EGL-backed SDL OpenGL context");
         return false;
     }
-    const char *drm_device = current_drm_device(egl_display);
-    view->display = drm_device
+    view->egl_display = egl_display;
+    const bool dmabuf_supported = ktn::wpe::supports_dmabuf_egl_import(egl_display);
+    const char *drm_device = dmabuf_supported ? current_drm_device(egl_display) : nullptr;
+    const bool has_device_factory = wpe_display_headless_new_for_device != nullptr;
+    view->display = (drm_device && has_device_factory)
         ? wpe_display_headless_new_for_device(drm_device, &display_error)
         : wpe_display_headless_new();
-    if (drm_device && view->debug) {
+    if (!dmabuf_supported) {
+        force_shm_display(view->display);
+        if (view->debug) {
+            std::fprintf(
+                stderr,
+                "webview-kmp WPE: EGL DMA-BUF import unavailable; forcing shared-memory buffers\n"
+            );
+        }
+    } else if (drm_device && view->debug) {
         std::fprintf(stderr, "webview-kmp WPE: using EGL DRM device %s\n", drm_device);
     }
 #else
     view->display = wpe_display_headless_new();
-    if (view->display) {
-        WPEDisplayClass *display_class = WPE_DISPLAY_GET_CLASS(view->display);
-        display_class->get_drm_device = no_drm_device;
-        display_class->get_preferred_buffer_formats = no_buffer_formats;
-        display_class->get_egl_display = no_egl_display;
-    }
+    force_shm_display(view->display);
 #endif
     if (!view->display || !wpe_display_connect(view->display, &display_error)) {
         ktn::wpe::set_error(
@@ -201,6 +215,14 @@ KtnWpeWebView *ktn_wpe_webview_create(
 ) {
     auto *view = new KtnWpeWebView();
     view->debug = debug_logging != 0;
+    if (!ktn::wpe::ensure_runtime_loaded()) {
+        const char *status = ktn::wpe::runtime_status();
+        ktn::wpe::set_error(
+            view,
+            status && status[0] ? status : "WPE WebKit runtime is not available"
+        );
+        return view;
+    }
     if (!init_display(view)) return view;
 
     init_network_session(view, ephemeral_profile, data_directory, cache_directory);
@@ -235,6 +257,10 @@ KtnWpeWebView *ktn_wpe_webview_create(
 
 void ktn_wpe_webview_destroy(KtnWpeWebView *view) {
     if (!view) return;
+    if (!ktn::wpe::is_runtime_loaded()) {
+        delete view;
+        return;
+    }
     if (view->wpe_view) {
         g_signal_handlers_disconnect_by_data(view->wpe_view, view);
         g_object_set_data(G_OBJECT(view->wpe_view), "webview-kmp-wpe", nullptr);
@@ -249,6 +275,7 @@ void ktn_wpe_webview_destroy(KtnWpeWebView *view) {
 #ifndef KTN_WPE_PIXEL_ONLY
     if (view->framebuffer) glDeleteFramebuffers(1, &view->framebuffer);
     if (view->texture) glDeleteTextures(1, &view->texture);
+    ktn::wpe::destroy_egl_image(view);
 #endif
     if (view->web_view) {
         WebKitUserContentManager *content_manager =

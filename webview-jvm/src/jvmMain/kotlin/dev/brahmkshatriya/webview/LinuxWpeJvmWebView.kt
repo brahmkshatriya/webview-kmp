@@ -47,6 +47,9 @@ private interface WpeNativeBridge : Library {
         ): Int
     }
 
+    fun ktn_wpe_webview_runtime_available(): Int
+    fun ktn_wpe_webview_runtime_status(): String?
+
     fun ktn_wpe_webview_create(
         uri: String?,
         javaScriptEnabled: Int,
@@ -204,7 +207,16 @@ private val wpeExecutor: ScheduledExecutorService by lazy {
 
 internal fun linuxWpeAvailability(): WebViewBackendAvailability =
     wpeBridgeResult.fold(
-        onSuccess = { WebViewBackendAvailability.Available },
+        onSuccess = { bridge ->
+            if (bridge.ktn_wpe_webview_runtime_available() != 0) {
+                WebViewBackendAvailability.Available
+            } else {
+                WebViewBackendAvailability.Unavailable(
+                    bridge.ktn_wpe_webview_runtime_status()?.takeIf(String::isNotBlank)
+                        ?: "WPE WebKit runtime (libWPEWebKit-2.0.so.1) is not installed",
+                )
+            }
+        },
         onFailure = { error ->
             WebViewBackendAvailability.Unavailable(
                 error.message ?: "WPE WebKit JVM bridge could not be loaded",
@@ -214,6 +226,12 @@ internal fun linuxWpeAvailability(): WebViewBackendAvailability =
 
 internal fun createLinuxWpeController(config: WebViewConfig): WebViewController {
     val bridge = wpeBridgeResult.getOrThrow()
+    if (bridge.ktn_wpe_webview_runtime_available() == 0) {
+        throw IllegalStateException(
+            bridge.ktn_wpe_webview_runtime_status()?.takeIf(String::isNotBlank)
+                ?: "WPE WebKit runtime (libWPEWebKit-2.0.so.1) is not installed",
+        )
+    }
     return LinuxWpeJvmController(bridge, config)
 }
 

@@ -3,7 +3,13 @@
 package dev.brahmkshatriya.webview
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.findRootCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.viewinterop.InteropKeyEvent
 import androidx.compose.ui.viewinterop.InteropPointerEvent
 import androidx.compose.ui.viewinterop.InteropPointerEventType
@@ -11,22 +17,26 @@ import androidx.compose.ui.viewinterop.InteropRenderTarget
 import androidx.compose.ui.viewinterop.NativeInteropView
 import androidx.compose.ui.viewinterop.NativeView
 import cnames.structs.KtnWebView2
+import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_add_user_script
+import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_attach_native_host
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_can_go_back
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_can_go_forward
-import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_add_user_script
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_clear_browsing_data
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_clear_cookies
-import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_create
+import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_create_in_host
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_delete_cookie
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_delete_profile
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_destroy
+import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_detach_native_host
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_error
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_evaluate_javascript
+import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_find_host_window
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_get_cookies
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_go_back
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_go_forward
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_is_loading
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_is_ready
+import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_key
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_navigate
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_navigate_html
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_navigate_with_headers
@@ -42,11 +52,12 @@ import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_scroll
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_set_cookie
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_set_focused
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_set_message_callback
+import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_set_native_bounds
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_set_navigation_callback
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_stop
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_title
 import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_url
-import dev.brahmkshatriya.webview.internal.webview2.ktn_webview2_key
+import kotlin.math.roundToInt
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
@@ -160,8 +171,24 @@ public class SystemWebViewController public constructor(
     @Volatile
     private var nativeHandle: CPointer<KtnWebView2>? = null
     private var stateRef: StableRef<SystemWebViewController>? = null
+    private var nativeHostAttached: Boolean = false
+    private var lastNativeBounds: NativeHostBounds? = null
     private val closed = AtomicBoolean(false)
     private val initFailed = AtomicBoolean(false)
+
+    private class NativeHostBounds(
+        val left: Int,
+        val top: Int,
+        val width: Int,
+        val height: Int,
+        val contentOffsetX: Int,
+        val contentOffsetY: Int,
+        val contentWidth: Int,
+        val contentHeight: Int,
+        val rootWidth: Int,
+        val rootHeight: Int,
+        val visible: Boolean,
+    )
 
     private class PendingCommand(
         val execute: (CPointer<KtnWebView2>) -> Unit,
@@ -397,7 +424,73 @@ public class SystemWebViewController public constructor(
         destroyNative()
     }
 
-    private fun ensureHandle(): CPointer<KtnWebView2> {
+    internal fun attachNativeHost(parentWindow: COpaquePointer): Boolean {
+        if (closed.load() || initFailed.load()) return false
+        val view = ensureHandle(parentWindow)
+        val attached = ktn_webview2_attach_native_host(view, parentWindow) != 0
+        nativeHostAttached = attached
+        if (attached) {
+            lastNativeBounds?.let { applyNativeBounds(view, it) }
+        }
+        return attached
+    }
+
+    internal fun updateNativeBounds(coordinates: LayoutCoordinates) {
+        val root = coordinates.findRootCoordinates()
+        val unclipped = root.localBoundingBoxOf(sourceCoordinates = coordinates, clipBounds = false)
+        val clipped = root.localBoundingBoxOf(sourceCoordinates = coordinates, clipBounds = true)
+        val left = clipped.left.roundToInt()
+        val top = clipped.top.roundToInt()
+        val width = (clipped.right.roundToInt() - left).coerceAtLeast(0)
+        val height = (clipped.bottom.roundToInt() - top).coerceAtLeast(0)
+        val unclippedLeft = unclipped.left.roundToInt()
+        val unclippedTop = unclipped.top.roundToInt()
+        val contentWidth = (unclipped.right.roundToInt() - unclippedLeft).coerceAtLeast(0)
+        val contentHeight = (unclipped.bottom.roundToInt() - unclippedTop).coerceAtLeast(0)
+        val bounds =
+            NativeHostBounds(
+                left = left,
+                top = top,
+                width = width,
+                height = height,
+                contentOffsetX = unclippedLeft - left,
+                contentOffsetY = unclippedTop - top,
+                contentWidth = contentWidth,
+                contentHeight = contentHeight,
+                rootWidth = root.size.width,
+                rootHeight = root.size.height,
+                visible = !clipped.isEmpty && width > 0 && height > 0,
+            )
+        lastNativeBounds = bounds
+        if (closed.load() || initFailed.load() || !nativeHostAttached) return
+        val view = nativeHandle ?: return
+        applyNativeBounds(view, bounds)
+    }
+
+    internal fun detachNativeHost() {
+        nativeHostAttached = false
+        val view = nativeHandle ?: return
+        ktn_webview2_detach_native_host(view)
+    }
+
+    private fun applyNativeBounds(view: CPointer<KtnWebView2>, bounds: NativeHostBounds) {
+        ktn_webview2_set_native_bounds(
+            view = view,
+            left = bounds.left,
+            top = bounds.top,
+            width = bounds.width,
+            height = bounds.height,
+            content_offset_x = bounds.contentOffsetX,
+            content_offset_y = bounds.contentOffsetY,
+            content_width = bounds.contentWidth,
+            content_height = bounds.contentHeight,
+            root_width = bounds.rootWidth,
+            root_height = bounds.rootHeight,
+            visible = if (bounds.visible) 1 else 0,
+        )
+    }
+
+    private fun ensureHandle(parentWindow: COpaquePointer? = null): CPointer<KtnWebView2> {
         checkOpen()
         check(!initFailed.load()) { "WebViewController is closed" }
         nativeHandle?.let { return it }
@@ -419,11 +512,12 @@ public class SystemWebViewController public constructor(
                         WebViewProfile.Ephemeral -> 1
                         is WebViewProfile.Persistent -> 2
                     }
-                ktn_webview2_create(
+                ktn_webview2_create_in_host(
                     if (config.javaScript == JavaScriptMode.Enabled) 1 else 0,
                     userAgent,
                     profileMode,
                     profileName,
+                    parentWindow,
                     staticCFunction(::onWebView2StateChanged),
                     callbackRef.asCPointer(),
                 )
@@ -528,6 +622,7 @@ public class SystemWebViewController public constructor(
     private fun destroyNative(): Unit {
         drainPendingCommands()
         failAllPending()
+        nativeHostAttached = false
         val view = nativeHandle
         nativeHandle = null
         if (view != null) {
@@ -543,7 +638,9 @@ public class SystemWebViewController public constructor(
         if (closed.load()) return
         refreshState()
         flushPendingIfReady()
-        interopView.requestRender()
+        if (!nativeHostAttached) {
+            interopView.requestRender()
+        }
     }
 
     internal fun decideNavigation(
@@ -872,9 +969,30 @@ public fun PlatformWebView(
 ): Unit {
     val systemController =
         controller as? SystemWebViewController
-            ?: error("The selected backend cannot be rendered by NativeView")
-    NativeView(
-        factory = { systemController.interopView },
-        modifier = modifier,
-    )
+            ?: error("The selected backend cannot be rendered by Windows WebView2")
+    val hostWindow = remember(systemController) { ktn_webview2_find_host_window() }
+    if (hostWindow == null) {
+        NativeView(
+            factory = { systemController.interopView },
+            modifier = modifier,
+        )
+        return
+    }
+    DisposableEffect(systemController, hostWindow) {
+        systemController.attachNativeHost(hostWindow)
+        onDispose {
+            systemController.detachNativeHost()
+        }
+    }
+    Layout(
+        content = {},
+        modifier = modifier.onGloballyPositioned { coordinates ->
+            systemController.updateNativeBounds(coordinates)
+        },
+    ) { _, constraints ->
+        layout(
+            width = if (constraints.hasFixedWidth) constraints.maxWidth else constraints.minWidth,
+            height = if (constraints.hasFixedHeight) constraints.maxHeight else constraints.minHeight,
+        ) {}
+    }
 }

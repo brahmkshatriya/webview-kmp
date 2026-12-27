@@ -31,6 +31,7 @@ typedef void (*KtnWebView2MessageCallback)(
 KTN_WEBVIEW2_API int ktn_webview2_runtime_available(void);
 KTN_WEBVIEW2_API const char *ktn_webview2_runtime_status(void);
 KTN_WEBVIEW2_API void ktn_webview2_pump_events(void);
+KTN_WEBVIEW2_API void *ktn_webview2_find_host_window(void);
 
 KTN_WEBVIEW2_API KtnWebView2 *ktn_webview2_create(
     int javascript_enabled,
@@ -40,6 +41,34 @@ KTN_WEBVIEW2_API KtnWebView2 *ktn_webview2_create(
     KtnWebView2StateCallback state_callback,
     void *user_data
 );
+KTN_WEBVIEW2_API KtnWebView2 *ktn_webview2_create_in_host(
+    int javascript_enabled,
+    const char *user_agent,
+    int profile_mode,
+    const char *profile_name,
+    void *parent_hwnd,
+    KtnWebView2StateCallback state_callback,
+    void *user_data
+);
+KTN_WEBVIEW2_API int ktn_webview2_attach_native_host(
+    KtnWebView2 *view,
+    void *parent_hwnd
+);
+KTN_WEBVIEW2_API void ktn_webview2_set_native_bounds(
+    KtnWebView2 *view,
+    int left,
+    int top,
+    int width,
+    int height,
+    int content_offset_x,
+    int content_offset_y,
+    int content_width,
+    int content_height,
+    int root_width,
+    int root_height,
+    int visible
+);
+KTN_WEBVIEW2_API void ktn_webview2_detach_native_host(KtnWebView2 *view);
 KTN_WEBVIEW2_API void ktn_webview2_destroy(KtnWebView2 *view);
 
 KTN_WEBVIEW2_API int ktn_webview2_is_ready(KtnWebView2 *view);

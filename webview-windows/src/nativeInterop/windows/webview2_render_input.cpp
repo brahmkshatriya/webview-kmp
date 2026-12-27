@@ -120,12 +120,14 @@ HWND find_input_window(HWND parent) {
 
 HWND input_window_of(KtnWebView2 *view) {
     const auto state = state_of(view);
-    if (!state || !state->host || state->closed) return nullptr;
-    return find_input_window(state->host);
+    if (!state || state->closed) return nullptr;
+    HWND host = state->active_host_hwnd();
+    if (!host) return nullptr;
+    return find_input_window(host);
 }
 
-WPARAM mouse_modifiers(unsigned int modifiers) {
-    WPARAM result = 0;
+WPARAM mouse_modifiers(unsigned int modifiers, unsigned int pressed_buttons) {
+    WPARAM result = pressed_buttons;
     if (modifiers & 1u) result |= MK_CONTROL;
     if (modifiers & 2u) result |= MK_SHIFT;
     return result;
@@ -217,7 +219,7 @@ int ktn_webview2_render_pixels(
     int stride
 ) {
     const auto state = state_of(view);
-    if (!state || state->closed || !pixels || width <= 0 || height <= 0 || stride < width * 4) {
+    if (!state || state->closed || state->embedded || !pixels || width <= 0 || height <= 0 || stride < width * 4) {
         return 0;
     }
     state->width = width > 0 ? width : 1;
@@ -242,8 +244,19 @@ int ktn_webview2_render_pixels(
 
 void ktn_webview2_set_focused(KtnWebView2 *view, int focused) {
     const auto state = state_of(view);
-    if (!state || !state->controller || state->closed || !focused) return;
-    state->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    if (!state || state->closed) return;
+    if (focused) {
+        if (state->controller) {
+            state->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+        return;
+    }
+    if (state->embedded && state->parent_window && state->embedded_host && IsWindow(state->parent_window)) {
+        HWND current_focus = GetFocus();
+        if (current_focus && (current_focus == state->embedded_host || IsChild(state->embedded_host, current_focus))) {
+            SetFocus(state->parent_window);
+        }
+    }
 }
 
 void ktn_webview2_pointer_motion(
@@ -253,9 +266,11 @@ void ktn_webview2_pointer_motion(
     unsigned int,
     unsigned int modifiers
 ) {
+    const auto state = state_of(view);
+    if (!state || state->closed || state->embedded) return;
     HWND input = input_window_of(view);
     if (!input) return;
-    PostMessageW(input, WM_MOUSEMOVE, mouse_modifiers(modifiers), MAKELPARAM(x, y));
+    PostMessageW(input, WM_MOUSEMOVE, mouse_modifiers(modifiers, state->pressed_buttons), MAKELPARAM(x, y));
 }
 
 void ktn_webview2_pointer_button(
@@ -267,8 +282,18 @@ void ktn_webview2_pointer_button(
     int pressed,
     unsigned int modifiers
 ) {
+    const auto state = state_of(view);
+    if (!state || state->closed || state->embedded) return;
     HWND input = input_window_of(view);
     if (!input) return;
+    const unsigned int button_flag = button == kMouseButtonRight
+        ? MK_RBUTTON
+        : (button == kMouseButtonMiddle ? MK_MBUTTON : MK_LBUTTON);
+    if (pressed) {
+        state->pressed_buttons |= button_flag;
+    } else {
+        state->pressed_buttons &= ~button_flag;
+    }
     const UINT down = button == kMouseButtonRight
         ? WM_RBUTTONDOWN
         : (button == kMouseButtonMiddle ? WM_MBUTTONDOWN : WM_LBUTTONDOWN);
@@ -278,7 +303,7 @@ void ktn_webview2_pointer_button(
     PostMessageW(
         input,
         pressed ? down : up,
-        mouse_modifiers(modifiers),
+        mouse_modifiers(modifiers, state->pressed_buttons),
         MAKELPARAM(x, y)
     );
 }
@@ -292,6 +317,8 @@ void ktn_webview2_scroll(
     double delta_y,
     unsigned int modifiers
 ) {
+    const auto state = state_of(view);
+    if (!state || state->closed || state->embedded) return;
     HWND input = input_window_of(view);
     if (!input) return;
     POINT point{x, y};
@@ -301,7 +328,7 @@ void ktn_webview2_scroll(
         PostMessageW(
             input,
             WM_MOUSEWHEEL,
-            MAKEWPARAM(mouse_modifiers(modifiers), static_cast<WORD>(wheel)),
+            MAKEWPARAM(mouse_modifiers(modifiers, state->pressed_buttons), static_cast<WORD>(wheel)),
             MAKELPARAM(point.x, point.y)
         );
     }
@@ -310,7 +337,7 @@ void ktn_webview2_scroll(
         PostMessageW(
             input,
             WM_MOUSEHWHEEL,
-            MAKEWPARAM(mouse_modifiers(modifiers), static_cast<WORD>(wheel)),
+            MAKEWPARAM(mouse_modifiers(modifiers, state->pressed_buttons), static_cast<WORD>(wheel)),
             MAKELPARAM(point.x, point.y)
         );
     }
@@ -323,6 +350,8 @@ void ktn_webview2_key(
     int pressed,
     unsigned int modifiers
 ) {
+    const auto state = state_of(view);
+    if (!state || state->closed || state->embedded) return;
     HWND input = input_window_of(view);
     if (!input) return;
 

@@ -21,6 +21,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -44,36 +46,84 @@ internal data class LinuxBrowser(
     val executable: String,
 )
 
-private val chromiumExecutableNames =
+internal val chromiumExecutableNames =
     listOf(
         "google-chrome-stable",
         "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-unstable",
         "chromium",
         "chromium-browser",
+        "chromium-freeworld",
+        "chromium-snapshot",
+        "chromium-dev",
         "brave-browser",
         "brave-browser-stable",
+        "brave",
+        "brave-browser-beta",
+        "brave-browser-nightly",
         "microsoft-edge-stable",
         "microsoft-edge",
+        "microsoft-edge-beta",
+        "microsoft-edge-dev",
         "vivaldi-stable",
         "vivaldi",
+        "vivaldi-snapshot",
         "ungoogled-chromium",
+        "helium-browser",
         "thorium-browser",
-        "chromium-freeworld",
+        "cromite",
+        "cromite-browser",
+        "iridium-browser",
+        "trivalent",
         "opera",
+        "opera-beta",
+        "opera-developer",
+        "yandex-browser-stable",
+        "yandex-browser",
+        "yandex-browser-beta",
+        "flashpeak-slimjet",
+        "slimjet",
+        "iron-browser",
+        "naver-whale-stable",
+        "naver-whale",
+        "sidekick-browser-stable",
+        "sidekick-browser",
+        "ulaa-browser",
+        "wavebox",
     )
 
-private val firefoxExecutableNames =
+internal val firefoxExecutableNames =
     listOf(
         "firefox",
+        "firefox-esr",
+        "firefox-beta",
         "firefox-developer-edition",
         "firefox-nightly",
+        "firefox-bin",
+        "firefox-esr-bin",
+        "firefox-developer-edition-bin",
+        "firefox-nightly-bin",
         "librewolf",
+        "librewolf-bin",
         "floorp",
+        "floorp-bin",
         "waterfox",
+        "waterfox-current",
+        "waterfox-g",
+        "waterfox-bin",
         "zen-browser",
         "zen",
+        "zen-twilight",
+        "zen-browser-bin",
+        "cachy-browser",
+        "firedragon",
+        "mercury-browser",
         "mullvad-browser",
+        "mullvad-browser-bin",
         "icecat",
+        "iceweasel",
+        "abrowser",
     )
 
 /** A host-installed Chromium-family browser embedded through Wayland AppView. */
@@ -92,6 +142,7 @@ public object ChromiumWebViewBackend : WebViewBackendProvider {
             WebViewCapability.Cookies,
             WebViewCapability.UserScripts,
             WebViewCapability.Profiles,
+            WebViewCapability.WebMessaging,
         )
 
     override fun availability(): WebViewBackendAvailability =
@@ -137,6 +188,7 @@ public object FirefoxWebViewBackend : WebViewBackendProvider {
             WebViewCapability.Cookies,
             WebViewCapability.UserScripts,
             WebViewCapability.Profiles,
+            WebViewCapability.WebMessaging,
         )
 
     override fun availability(): WebViewBackendAvailability =
@@ -174,6 +226,8 @@ internal class BrowserAppViewController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val sessionReady = CompletableDeferred<BrowserPageSession>()
     private val mutableStates = MutableStateFlow(WebViewState())
+    private val mutableMessages = MutableSharedFlow<WebViewMessage>(extraBufferCapacity = 64)
+    private val messagingRequested = AtomicBoolean(config.userScripts.isNotEmpty())
     private val pageSessionRef = AtomicReference<BrowserPageSession?>(null)
     private val closed = AtomicBoolean(false)
     private val commandChannel = Channel<BrowserCommand>(Channel.UNLIMITED)
@@ -197,6 +251,7 @@ internal class BrowserAppViewController(
     override val states: StateFlow<WebViewState> = mutableStates
     override val state: WebViewState
         get() = mutableStates.value
+    override val messages: Flow<WebViewMessage> = mutableMessages
     override val profile: WebViewProfile = config.profile
     override val cookies: WebViewCookieStore = object : WebViewCookieStore {
         override suspend fun get(url: String): List<WebViewCookie> =
@@ -228,6 +283,7 @@ internal class BrowserAppViewController(
             if (config.initialUrl != null) config.initialHeaders.toMap() else emptyMap()
         mutableStates.value = WebViewState(url = initialUrl, isLoading = true)
         startCommandActor()
+        observeMessageSubscribers()
         if (!appView.launch(browserCommand())) {
             val failure = IllegalStateException(appView.error ?: "Failed to launch ${browser.executable}")
             mutableStates.value = mutableStates.value.copy(isLoading = false, error = failure.message)
@@ -279,13 +335,27 @@ internal class BrowserAppViewController(
     private suspend fun connectBrowserSession(
         expectedUrl: String? = initialBrowserUrl(browser.family),
         maxAttempts: Int = 160,
-    ): BrowserPageSession =
-        when (browser.family) {
-            LinuxBrowserFamily.Chromium ->
-                connectChromiumPageSession(remoteDebuggingPort, expectedUrl, maxAttempts)
-            LinuxBrowserFamily.Firefox ->
-                connectFirefoxPageSession(remoteDebuggingPort, expectedUrl, maxAttempts)
+    ): BrowserPageSession {
+        val onMessage: (String) -> Unit = { payload ->
+            mutableMessages.tryEmit(WebViewMessage(data = payload, url = mutableStates.value.url))
         }
+        return when (browser.family) {
+            LinuxBrowserFamily.Chromium ->
+                connectChromiumPageSession(remoteDebuggingPort, expectedUrl, maxAttempts, onMessage)
+            LinuxBrowserFamily.Firefox ->
+                connectFirefoxPageSession(remoteDebuggingPort, expectedUrl, maxAttempts, onMessage)
+        }
+    }
+
+    private fun observeMessageSubscribers() {
+        scope.launch {
+            mutableMessages.subscriptionCount.collect { count ->
+                if (count > 0 && messagingRequested.compareAndSet(false, true)) {
+                    submit { enableMessaging() }
+                }
+            }
+        }
+    }
 
     private suspend fun initializeSession(
         session: BrowserPageSession,
@@ -293,6 +363,10 @@ internal class BrowserAppViewController(
         initialHeaders: Map<String, String>,
     ) {
         try {
+            if (messagingRequested.load() || mutableMessages.subscriptionCount.value > 0) {
+                messagingRequested.store(true)
+                session.enableMessaging()
+            }
             session.installUserScripts(config.userScripts)
             session.initialize(initialUrl, initialHeaders)
         } catch (failure: Throwable) {
@@ -348,6 +422,10 @@ internal class BrowserAppViewController(
             return null
         }
         try {
+            if (messagingRequested.load() || mutableMessages.subscriptionCount.value > 0) {
+                messagingRequested.store(true)
+                next.enableMessaging()
+            }
             next.installUserScripts(config.userScripts)
         } catch (e: CancellationException) {
             runCatching { next.close() }
@@ -418,6 +496,11 @@ internal class BrowserAppViewController(
         if (result.isFailure) {
             callback(JavaScriptResult.Error("WebViewController is closed"))
         }
+    }
+
+    override fun postMessage(data: String) {
+        checkOpen()
+        submit { postMessage(data) }
     }
 
     override fun close() {

@@ -13,6 +13,7 @@ val linuxInteropDir = layout.projectDirectory.dir("src/nativeInterop/linux")
 val linuxInteropIncludeDir = linuxInteropDir.dir("include")
 val commonNativeIncludeDir = rootProject.layout.projectDirectory.dir("webview-core/src/nativeInterop/common/include")
 val wpeBridgeSources = listOf(
+    "wpe_dynamic_api.cpp",
     "system_webview_wpe.cpp",
     "wpe_webview_render.cpp",
     "wpe_webview_navigation.cpp",
@@ -21,6 +22,7 @@ val wpeBridgeSources = listOf(
 )
 val wpeBridgeSourceFiles = wpeBridgeSources.map { linuxInteropDir.file(it) }
 val wpeBridgeHeaders = listOf(
+    linuxInteropDir.file("wpe_dynamic_api.hpp"),
     linuxInteropDir.file("wpe_webview_internal.hpp"),
     linuxInteropIncludeDir.file("system_webview_wpe.h"),
     commonNativeIncludeDir.file("ktn_webview_bridge_common.hpp"),

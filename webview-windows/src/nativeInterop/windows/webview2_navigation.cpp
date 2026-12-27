@@ -303,6 +303,10 @@ public:
         configure_webview_settings(*state);
         register_webview_handlers(state);
 
+        state->applied_embedded_state = false;
+        state->applied_offscreen_width = 0;
+        state->applied_offscreen_height = 0;
+        state->applied_controller_visible = false;
         state->apply_bounds();
         state->ready = true;
         state->loading = false;
@@ -335,8 +339,13 @@ public:
 
         environment->AddRef();
         state->environment = environment;
+        HWND target_host = state->active_host_hwnd();
+        if (!target_host) {
+            state->set_error("WebView2 host window is unavailable");
+            return S_OK;
+        }
         auto *handler = new ControllerCompletedHandler(state);
-        const HRESULT result = environment->CreateCoreWebView2Controller(state->host, handler);
+        const HRESULT result = environment->CreateCoreWebView2Controller(target_host, handler);
         handler->Release();
         if (FAILED(result)) state->set_error(hresult_text("CreateCoreWebView2Controller", result));
         return S_OK;

@@ -35,6 +35,7 @@ val macosInteropDir = layout.projectDirectory.dir("src/nativeInterop/macos")
 val macosIncludeDir = macosInteropDir.dir("include")
 
 val wpeBridgeSources = listOf(
+    "wpe_dynamic_api.cpp",
     "system_webview_wpe.cpp",
     "wpe_webview_render.cpp",
     "wpe_webview_navigation.cpp",
@@ -42,6 +43,7 @@ val wpeBridgeSources = listOf(
     "wpe_webview_input.cpp",
 ).map { linuxInteropDir.file(it) }
 val wpeBridgeInputs = wpeBridgeSources + listOf(
+    linuxInteropDir.file("wpe_dynamic_api.hpp"),
     linuxInteropDir.file("wpe_webview_internal.hpp"),
     linuxIncludeDir.file("system_webview_wpe.h"),
     commonNativeIncludeDir.file("ktn_webview_bridge_common.hpp"),
@@ -87,8 +89,8 @@ fun jvmWpeBridgeScript(missingMessage: String, outputPath: String): String {
           -I"${linuxIncludeDir.asFile.absolutePath}" \
           -I"${commonNativeIncludeDir.asFile.absolutePath}" \
           $quotedSources \
-          $("${'$'}WEBVIEW_KMP_WPE_PKG_CONFIG" --libs wpe-webkit-2.0) \
           -lpthread \
+          -ldl \
           -o "$outputPath"
     """.trimIndent()
 }
@@ -185,6 +187,7 @@ val buildJvmWebView2WindowsX64 = tasks.register<Exec>("buildJvmWebView2BridgeWin
                 "-luuid",
                 "-lwindowscodecs",
                 "-luser32",
+                "-lcomctl32",
                 "-lshell32",
                 "-lgdi32",
                 "-Wl,--start-group",

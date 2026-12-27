@@ -77,6 +77,10 @@ internal interface BrowserPageSession {
 
     suspend fun evaluateJavaScript(script: String): JavaScriptResult
 
+    suspend fun enableMessaging()
+
+    suspend fun postMessage(data: String)
+
     suspend fun installUserScripts(scripts: List<WebViewUserScript>)
 
     suspend fun snapshot(): BrowserPageSnapshot
@@ -130,6 +134,7 @@ internal suspend fun connectChromiumPageSession(
     port: Int,
     expectedUrl: String? = null,
     maxAttempts: Int = 160,
+    onMessage: (String) -> Unit = {},
 ): BrowserPageSession {
     var lastFailure: Throwable? = null
     repeat(maxAttempts) {
@@ -150,8 +155,7 @@ internal suspend fun connectChromiumPageSession(
                 check(path.startsWith('/')) { "Unexpected Chrome debugger WebSocket URL: $webSocketUrl" }
                 val rpc = WebSocketRpc.connect(port, path)
                 try {
-                    rpc.call("Page.enable")
-                    return ChromiumPageSession(rpc)
+                    return initializeChromiumPageSession(rpc, onMessage)
                 } catch (failure: Throwable) {
                     runCatching { rpc.close() }
                     throw failure
@@ -167,10 +171,32 @@ internal suspend fun connectChromiumPageSession(
     error("Chrome DevTools endpoint did not become ready: ${lastFailure?.message ?: "unknown error"}")
 }
 
+private suspend fun initializeChromiumPageSession(
+    rpc: WebSocketRpc,
+    onMessage: (String) -> Unit,
+): ChromiumPageSession {
+    rpc.call("Page.enable")
+    val frame = rpc.call("Page.getFrameTree")["result"]
+        ?.jsonObject
+        ?.get("frameTree")
+        ?.jsonObject
+        ?.get("frame")
+        ?.jsonObject
+    val mainFrameId = frame?.get("id")?.jsonPrimitive?.contentOrNull
+    val initialUrl = frame?.get("url")?.jsonPrimitive?.contentOrNull
+    return ChromiumPageSession(
+        rpc = rpc,
+        initialMainFrameId = mainFrameId,
+        initialUrl = initialUrl,
+        onMessage = onMessage,
+    )
+}
+
 internal suspend fun connectFirefoxPageSession(
     port: Int,
     expectedUrl: String? = null,
     maxAttempts: Int = 160,
+    onMessage: (String) -> Unit = {},
 ): BrowserPageSession {
     var lastFailure: Throwable? = null
     repeat(maxAttempts) {
@@ -207,7 +233,7 @@ internal suspend fun connectFirefoxPageSession(
                         put("contexts", JsonArray(listOf(JsonPrimitive(context))))
                     },
                 )
-                return FirefoxPageSession(rpc, context)
+                return FirefoxPageSession(rpc, context, onMessage)
             } catch (failure: Throwable) {
                 runCatching { rpc.close() }
                 throw failure
@@ -222,13 +248,39 @@ internal suspend fun connectFirefoxPageSession(
     error("Firefox WebDriver BiDi endpoint did not become ready: ${lastFailure?.message ?: "unknown error"}")
 }
 
+private suspend fun installFirefoxMessagingBridge(rpc: WebSocketRpc, context: String) {
+    val channelValue = buildJsonObject { put("channel", FIREFOX_MESSAGE_CHANNEL) }
+    val channelArg = buildJsonObject {
+        put("type", "channel")
+        put("value", channelValue)
+    }
+    val params = buildJsonObject {
+        put("functionDeclaration", firefoxMessagingBridgeFunction)
+        put("arguments", JsonArray(listOf(channelArg)))
+        put("contexts", JsonArray(listOf(JsonPrimitive(context))))
+    }
+    rpc.call("script.addPreloadScript", params)
+}
+
 private class ChromiumPageSession(
     private val rpc: WebSocketRpc,
+    initialMainFrameId: String?,
+    initialUrl: String?,
+    private val onMessage: (String) -> Unit,
 ) : BrowserPageSession {
+    private var mainFrameId: String? = initialMainFrameId
+    private var lastEventUrl: String? = initialUrl
+    private var isLoading: Boolean = false
+    private var messagingEnabled: Boolean = false
     private var lastCanGoBack: Boolean = false
     private var lastCanGoForward: Boolean = false
 
+    init {
+        rpc.defaultEventHandler = ::handleProtocolEvent
+    }
+
     override suspend fun navigate(url: String, headers: Map<String, String>) {
+        isLoading = true
         if (headers.isEmpty()) {
             rpc.call("Page.navigate", buildJsonObject { put("url", url) })
             return
@@ -289,16 +341,36 @@ private class ChromiumPageSession(
     }
 
     override suspend fun reload() {
+        isLoading = true
         rpc.call("Page.reload")
     }
 
     override suspend fun stopLoading() {
         rpc.call("Page.stopLoading")
+        isLoading = false
     }
 
     override suspend fun goBack(): Unit = navigateHistory(-1)
 
     override suspend fun goForward(): Unit = navigateHistory(1)
+
+    override suspend fun enableMessaging() {
+        if (messagingEnabled) return
+        rpc.call("Runtime.enable")
+        rpc.call(
+            "Runtime.addBinding",
+            buildJsonObject { put("name", CHROMIUM_MESSAGE_BINDING) },
+        )
+        rpc.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            buildJsonObject { put("source", chromiumMessagingBridgeScript) },
+        )
+        messagingEnabled = true
+    }
+
+    override suspend fun postMessage(data: String) {
+        evaluateJavaScript(dispatchHostMessageScript(data))
+    }
 
     override suspend fun evaluateJavaScript(script: String): JavaScriptResult {
         val response =
@@ -331,7 +403,6 @@ private class ChromiumPageSession(
     }
 
     override suspend fun snapshot(): BrowserPageSnapshot {
-        val state = readDocumentSnapshotOrNull()
         val history = readNavigationHistoryOrNull()
         val index = history?.get("currentIndex")?.jsonPrimitive?.intOrNull ?: 0
         val entries = history?.get("entries")?.jsonArray ?: JsonArray(emptyList())
@@ -342,20 +413,10 @@ private class ChromiumPageSession(
             lastCanGoBack = index > 0
             lastCanGoForward = index >= 0 && index < entries.lastIndex
         }
-        if (state == null) {
-            return BrowserPageSnapshot(
-                url = historyUrl,
-                title = historyTitle,
-                isLoading = true,
-                progress = 0.5f,
-                canGoBack = lastCanGoBack,
-                canGoForward = lastCanGoForward,
-            )
-        }
-        val loading = state["readyState"]?.jsonPrimitive?.contentOrNull != "complete"
+        val loading = isLoading
         return BrowserPageSnapshot(
-            url = state["url"]?.jsonPrimitive?.contentOrNull ?: historyUrl,
-            title = state["title"]?.jsonPrimitive?.contentOrNull ?: historyTitle,
+            url = historyUrl ?: lastEventUrl,
+            title = historyTitle,
             isLoading = loading,
             progress = if (loading) 0.5f else 1f,
             canGoBack = lastCanGoBack,
@@ -417,6 +478,7 @@ private class ChromiumPageSession(
         val entries = history["entries"]?.jsonArray ?: return
         val target = entries.getOrNull(index + delta)?.jsonObject ?: return
         val entryId = target["id"]?.jsonPrimitive?.intOrNull ?: return
+        isLoading = true
         rpc.call("Page.navigateToHistoryEntry", buildJsonObject { put("entryId", entryId) })
     }
 
@@ -431,47 +493,72 @@ private class ChromiumPageSession(
             null
         }
 
-    private suspend fun readDocumentSnapshotOrNull(): JsonObject? =
-        try {
-            browserJson.parseToJsonElement(evaluateSnapshotPayload()).jsonObject
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: BrowserTransportException) {
-            throw e
-        } catch (_: Throwable) {
-            null
+    private fun handleProtocolEvent(
+        event: JsonObject,
+        @Suppress("UNUSED_PARAMETER") responder: WebSocketRpc.EventResponder,
+    ) {
+        val method = event["method"]?.jsonPrimitive?.contentOrNull ?: return
+        val params = event["params"]?.jsonObject ?: return
+        when (method) {
+            "Page.frameStartedLoading" -> {
+                if (isMainFrameEvent(params["frameId"]?.jsonPrimitive?.contentOrNull)) {
+                    isLoading = true
+                }
+            }
+            "Page.frameStoppedLoading" -> {
+                if (isMainFrameEvent(params["frameId"]?.jsonPrimitive?.contentOrNull)) {
+                    isLoading = false
+                }
+            }
+            "Page.loadEventFired" -> {
+                isLoading = false
+            }
+            "Page.frameNavigated" -> handleFrameNavigated(params)
+            "Page.navigatedWithinDocument" -> {
+                if (isMainFrameEvent(params["frameId"]?.jsonPrimitive?.contentOrNull)) {
+                    params["url"]?.jsonPrimitive?.contentOrNull?.let { lastEventUrl = it }
+                    isLoading = false
+                }
+            }
+            "Runtime.bindingCalled" -> handleBindingCalled(params)
         }
+    }
 
-    private suspend fun evaluateSnapshotPayload(): String {
-        val response =
-            rpc.call(
-                "Runtime.evaluate",
-                buildJsonObject {
-                    put(
-                        "expression",
-                        "JSON.stringify({url:location.href,title:document.title,readyState:document.readyState})",
-                    )
-                    put("awaitPromise", false)
-                    put("returnByValue", true)
-                },
-            )
-        val result = response["result"]?.jsonObject ?: error("Missing CDP result")
-        result["exceptionDetails"]?.let { error(chromiumExceptionMessage(it.jsonObject)) }
-        return result["result"]
-            ?.jsonObject
-            ?.get("value")
-            ?.jsonPrimitive
-            ?.contentOrNull
-            ?: error("CDP expression did not return a string")
+    private fun handleFrameNavigated(params: JsonObject) {
+        val frame = params["frame"]?.jsonObject ?: return
+        if (frame["parentId"]?.jsonPrimitive?.contentOrNull != null) return
+        frame["id"]?.jsonPrimitive?.contentOrNull?.let { mainFrameId = it }
+        frame["url"]?.jsonPrimitive?.contentOrNull?.let { lastEventUrl = it }
+        val navType = params["type"]?.jsonPrimitive?.contentOrNull
+        if (navType == "BackForwardCacheRestore") {
+            isLoading = false
+        }
+    }
+
+    private fun handleBindingCalled(params: JsonObject) {
+        if (params["name"]?.jsonPrimitive?.contentOrNull != CHROMIUM_MESSAGE_BINDING) return
+        val payload = params["payload"]?.jsonPrimitive?.contentOrNull ?: return
+        onMessage(payload)
+    }
+
+    private fun isMainFrameEvent(frameId: String?): Boolean {
+        val known = mainFrameId ?: return true
+        return frameId == null || frameId == known
     }
 }
 
 private class FirefoxPageSession(
     private val rpc: WebSocketRpc,
     private val context: String,
+    private val onMessage: (String) -> Unit,
 ) : BrowserPageSession {
     private var historyIndex: Int = 0
     private var maxHistoryIndex: Int = 0
+    private var messagingEnabled: Boolean = false
+
+    init {
+        rpc.defaultEventHandler = ::handleProtocolEvent
+    }
 
     override suspend fun initialize(url: String, headers: Map<String, String>) {
         val current = snapshot().url
@@ -600,10 +687,13 @@ private class FirefoxPageSession(
 
     override suspend fun evaluateJavaScript(script: String): JavaScriptResult {
         val quoted = JsonPrimitive(script).toString()
-        val response =
-            evaluateExpression(
-                "(async()=>{const __v=await (0,eval)($quoted);return JSON.stringify(__v===undefined?null:__v)})()",
-            )
+        val wrapper =
+            "(async()=>{" +
+                "try{const __v=await (0,eval)($quoted);" +
+                "return JSON.stringify({ok:true,value:__v===undefined?null:__v,isUndefined:__v===undefined});}" +
+                "catch(__e){return JSON.stringify({ok:false,error:String(__e&&__e.message||__e)});}" +
+                "})()"
+        val response = evaluateExpression(wrapper)
         if (response["type"]?.jsonPrimitive?.contentOrNull == "exception") {
             val text =
                 response["exceptionDetails"]
@@ -615,10 +705,38 @@ private class FirefoxPageSession(
             return JavaScriptResult.Error(text)
         }
         val value = response["result"]?.jsonObject
-        if (value?.get("type")?.jsonPrimitive?.contentOrNull != "string") {
-            return JavaScriptResult.Error("Firefox BiDi did not return a JSON string result")
+        val rawJson = value?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull == "string" }
+            ?.get("value")
+            ?.jsonPrimitive
+            ?.contentOrNull
+            ?: return JavaScriptResult.Error("Firefox BiDi did not return a JSON string result")
+        val envelope = browserJson.parseToJsonElement(rawJson).jsonObject
+        if (envelope["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+            return JavaScriptResult.Error(
+                envelope["error"]?.jsonPrimitive?.contentOrNull ?: "JavaScript evaluation failed",
+            )
         }
-        return JavaScriptResult.Value(value["value"]?.jsonPrimitive?.contentOrNull)
+        if (envelope["isUndefined"]?.jsonPrimitive?.booleanOrNull == true) {
+            return JavaScriptResult.Value(null)
+        }
+        return JavaScriptResult.Value(envelope["value"]?.toString())
+    }
+
+    override suspend fun enableMessaging() {
+        if (messagingEnabled) return
+        rpc.call(
+            "session.subscribe",
+            buildJsonObject {
+                put("events", JsonArray(listOf(JsonPrimitive("script.message"))))
+                put("contexts", JsonArray(listOf(JsonPrimitive(context))))
+            },
+        )
+        installFirefoxMessagingBridge(rpc, context)
+        messagingEnabled = true
+    }
+
+    override suspend fun postMessage(data: String) {
+        evaluateExpression(dispatchHostMessageScript(data))
     }
 
     override suspend fun installUserScripts(scripts: List<WebViewUserScript>) {
@@ -724,6 +842,17 @@ private class FirefoxPageSession(
                 put("awaitPromise", true)
             },
         )["result"]?.jsonObject ?: error("Missing Firefox BiDi result")
+
+    private fun handleProtocolEvent(
+        event: JsonObject,
+        @Suppress("UNUSED_PARAMETER") responder: WebSocketRpc.EventResponder,
+    ) {
+        if (event["method"]?.jsonPrimitive?.contentOrNull != "script.message") return
+        val params = event["params"]?.jsonObject ?: return
+        if (params["channel"]?.jsonPrimitive?.contentOrNull != FIREFOX_MESSAGE_CHANNEL) return
+        val payload = params["data"]?.jsonObject?.get("value")?.jsonPrimitive?.contentOrNull ?: return
+        onMessage(payload)
+    }
 }
 
 private fun JsonObject.toChromiumCookie(): WebViewCookie =
@@ -881,6 +1010,42 @@ private fun mergeFirefoxHeaders(
     return JsonArray(result)
 }
 
+private const val CHROMIUM_MESSAGE_BINDING: String = "__webviewKmpPostMessage"
+private const val FIREFOX_MESSAGE_CHANNEL: String = "webviewKmp"
+
+private val chromiumMessagingBridgeScript: String =
+    """
+    (() => {
+        window.webviewKmp = window.webviewKmp || {};
+        window.webviewKmp.postMessage = data => {
+            if (typeof window.$CHROMIUM_MESSAGE_BINDING === 'function') {
+                window.$CHROMIUM_MESSAGE_BINDING(String(data));
+            }
+        };
+    })();
+    """.trimIndent()
+
+private val firefoxMessagingBridgeFunction: String =
+    """
+    (send) => {
+        window.webviewKmp = window.webviewKmp || {};
+        window.webviewKmp.postMessage = data => send(String(data));
+    }
+    """.trimIndent()
+
+private fun dispatchHostMessageScript(data: String): String {
+    val quoted = JsonPrimitive(data).toString()
+    return """
+        (() => {
+            const event = new MessageEvent('message', { data: $quoted });
+            if (window.webviewKmp && typeof window.webviewKmp.onmessage === 'function') {
+                window.webviewKmp.onmessage(event);
+            }
+            window.dispatchEvent(new MessageEvent('webview-kmp-message', { data: $quoted }));
+        })();
+    """.trimIndent()
+}
+
 private val browserJson = Json {
     ignoreUnknownKeys = true
     isLenient = true
@@ -897,6 +1062,7 @@ private class WebSocketRpc private constructor(
 ) {
     private val mutex = Mutex()
     private var nextId: Int = 1
+    var defaultEventHandler: ((JsonObject, EventResponder) -> Unit)? = null
 
     suspend fun call(
         method: String,
@@ -913,7 +1079,10 @@ private class WebSocketRpc private constructor(
                 traceBrowserProtocol("<- $raw")
                 val response = browserJson.parseToJsonElement(raw).jsonObject
                 if (response["id"]?.jsonPrimitive?.intOrNull != id) {
-                    if (response["method"] != null) onEvent?.invoke(response, responder)
+                    if (response["method"] != null) {
+                        defaultEventHandler?.invoke(response, responder)
+                        onEvent?.invoke(response, responder)
+                    }
                     continue
                 }
                 if (response["type"]?.jsonPrimitive?.contentOrNull == "error") {

@@ -30,6 +30,9 @@ typedef int (*KtnWpeNavigationCallback)(
     const char *headers_json
 );
 
+int ktn_wpe_webview_runtime_available(void);
+const char *ktn_wpe_webview_runtime_status(void);
+
 KtnWpeWebView *ktn_wpe_webview_create(
     const char *uri,
     int java_script_enabled,

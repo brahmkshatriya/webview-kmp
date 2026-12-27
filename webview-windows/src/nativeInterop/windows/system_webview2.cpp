@@ -1,8 +1,15 @@
 #include "webview2_internal.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <unordered_map>
+
+#ifndef WM_DPICHANGED_AFTERPARENT
+#define WM_DPICHANGED_AFTERPARENT 0x02E3
+#endif
 
 #ifdef KTN_WEBVIEW2_EMBEDDED_LOADER
 namespace ktn::webview2 {
@@ -193,6 +200,340 @@ std::wstring ensure_persistent_profile_folder(const char *profile_name) {
     return folder;
 }
 
+constexpr const wchar_t *kContainerClassName = L"KtnWebView2Container";
+constexpr const wchar_t *kOffscreenHostClassName = L"KtnWebView2OffscreenHost";
+constexpr UINT_PTR kParentSubclassId = static_cast<UINT_PTR>(0x4B544E57u);
+
+bool rect_equals(const RECT &a, const RECT &b) {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+bool is_own_webview_window(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t class_name[64]{};
+    const int length = GetClassNameW(hwnd, class_name, 64);
+    if (length <= 0) return false;
+    return std::wcscmp(class_name, kContainerClassName) == 0 ||
+        std::wcscmp(class_name, kOffscreenHostClassName) == 0;
+}
+
+bool is_sdl_window(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t class_name[64]{};
+    const int length = GetClassNameW(hwnd, class_name, 64);
+    return length > 0 && std::wcscmp(class_name, L"SDL_app") == 0;
+}
+
+bool is_valid_top_level_host(HWND hwnd, DWORD thread_id) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    if (GetWindowThreadProcessId(hwnd, nullptr) != thread_id) return false;
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CHILD) != 0) return false;
+    const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex_style & WS_EX_TOOLWINDOW) != 0) return false;
+    return !is_own_webview_window(hwnd);
+}
+
+struct ThreadHostSearch {
+    DWORD thread_id = 0;
+    HWND visible_sdl = nullptr;
+    HWND any_sdl = nullptr;
+    HWND visible_other = nullptr;
+};
+
+BOOL CALLBACK enum_thread_host_windows(HWND hwnd, LPARAM lparam) {
+    auto *search = reinterpret_cast<ThreadHostSearch *>(lparam);
+    if (!search || !is_valid_top_level_host(hwnd, search->thread_id)) return TRUE;
+    const bool visible = IsWindowVisible(hwnd) != FALSE;
+    if (is_sdl_window(hwnd)) {
+        if (visible && !search->visible_sdl) {
+            search->visible_sdl = hwnd;
+            return FALSE;
+        }
+        if (!search->any_sdl) search->any_sdl = hwnd;
+        return TRUE;
+    }
+    if (visible && !search->visible_other) {
+        search->visible_other = hwnd;
+    }
+    return TRUE;
+}
+
+LRESULT CALLBACK container_window_proc(HWND hwnd, UINT message, WPARAM w_param, LPARAM l_param) {
+    if (message == WM_ERASEBKGND) {
+        return 1;
+    }
+    if (message == WM_SETFOCUS) {
+        auto *state = reinterpret_cast<ktn::webview2::State *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (state && !state->closed && state->controller) {
+            state->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        }
+        return 0;
+    }
+    if (message == WM_DPICHANGED_AFTERPARENT) {
+        auto *state = reinterpret_cast<ktn::webview2::State *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (state && !state->closed) {
+            state->applied_embedded_state = false;
+            state->apply_bounds();
+            if (state->controller) {
+                state->controller->NotifyParentWindowPositionChanged();
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, w_param, l_param);
+}
+
+void ensure_window_classes_registered() {
+    static SRWLOCK class_lock = SRWLOCK_INIT;
+    static bool registered = false;
+    AcquireSRWLockExclusive(&class_lock);
+    if (!registered) {
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        WNDCLASSEXW container_class{};
+        container_class.cbSize = sizeof(container_class);
+        container_class.lpfnWndProc = &container_window_proc;
+        container_class.hInstance = instance;
+        container_class.lpszClassName = kContainerClassName;
+        RegisterClassExW(&container_class);
+
+        WNDCLASSEXW offscreen_class{};
+        offscreen_class.cbSize = sizeof(offscreen_class);
+        offscreen_class.lpfnWndProc = &DefWindowProcW;
+        offscreen_class.hInstance = instance;
+        offscreen_class.lpszClassName = kOffscreenHostClassName;
+        RegisterClassExW(&offscreen_class);
+        registered = true;
+    }
+    ReleaseSRWLockExclusive(&class_lock);
+}
+
+HWND create_offscreen_host_window() {
+    ensure_window_classes_registered();
+    return CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        kOffscreenHostClassName,
+        L"WebView KMP WebView2",
+        WS_POPUP,
+        -32000,
+        -32000,
+        1,
+        1,
+        nullptr,
+        nullptr,
+        GetModuleHandleW(nullptr),
+        nullptr
+    );
+}
+
+HWND create_embedded_container_window(HWND parent, ktn::webview2::State *state) {
+    ensure_window_classes_registered();
+    HWND child = CreateWindowExW(
+        0,
+        kContainerClassName,
+        L"",
+        WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        0,
+        0,
+        0,
+        0,
+        parent,
+        nullptr,
+        GetModuleHandleW(nullptr),
+        nullptr
+    );
+    if (child) {
+        SetWindowLongPtrW(child, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+    }
+    return child;
+}
+
+void restore_focus_to_parent(HWND parent, HWND embedded_host) {
+    if (!parent || !embedded_host || !IsWindow(parent)) return;
+    HWND focused = GetFocus();
+    if (focused && (focused == embedded_host || IsChild(embedded_host, focused))) {
+        SetFocus(parent);
+    }
+}
+
+struct ParentHostSubclass {
+    HWND parent = nullptr;
+    std::vector<std::weak_ptr<ktn::webview2::State>> views;
+};
+
+SRWLOCK g_parent_subclasses_lock = SRWLOCK_INIT;
+std::unordered_map<HWND, ParentHostSubclass *> g_parent_subclasses;
+
+std::vector<std::shared_ptr<ktn::webview2::State>> snapshot_attached_views(ParentHostSubclass *entry) {
+    std::vector<std::shared_ptr<ktn::webview2::State>> active;
+    if (!entry) return active;
+    AcquireSRWLockExclusive(&g_parent_subclasses_lock);
+    active.reserve(entry->views.size());
+    auto it = entry->views.begin();
+    while (it != entry->views.end()) {
+        if (auto locked = it->lock(); locked && !locked->closed) {
+            active.push_back(std::move(locked));
+            ++it;
+        } else {
+            it = entry->views.erase(it);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_parent_subclasses_lock);
+    return active;
+}
+
+LRESULT CALLBACK parent_host_subclass_proc(
+    HWND hwnd,
+    UINT message,
+    WPARAM w_param,
+    LPARAM l_param,
+    UINT_PTR subclass_id,
+    DWORD_PTR ref_data
+) {
+    auto *entry = reinterpret_cast<ParentHostSubclass *>(ref_data);
+    if (!entry) return DefSubclassProc(hwnd, message, w_param, l_param);
+
+    if (message == WM_LBUTTONDOWN ||
+        message == WM_RBUTTONDOWN ||
+        message == WM_MBUTTONDOWN ||
+        message == WM_NCLBUTTONDOWN) {
+        const auto active = snapshot_attached_views(entry);
+        HWND focused = GetFocus();
+        if (focused && focused != hwnd) {
+            for (const auto &view : active) {
+                if (view->embedded_host &&
+                    (focused == view->embedded_host || IsChild(view->embedded_host, focused))) {
+                    SetFocus(hwnd);
+                    break;
+                }
+            }
+        }
+        return DefSubclassProc(hwnd, message, w_param, l_param);
+    }
+
+    if (message == WM_MOVE || message == WM_MOVING || message == WM_WINDOWPOSCHANGED) {
+        const LRESULT result = DefSubclassProc(hwnd, message, w_param, l_param);
+        for (const auto &view : snapshot_attached_views(entry)) {
+            if (view->embedded && view->controller) {
+                view->controller->NotifyParentWindowPositionChanged();
+            }
+        }
+        return result;
+    }
+
+    if (message == WM_SIZE) {
+        const LRESULT result = DefSubclassProc(hwnd, message, w_param, l_param);
+        const bool minimized = (w_param == SIZE_MINIMIZED);
+        for (const auto &view : snapshot_attached_views(entry)) {
+            if (!view->embedded) continue;
+            view->parent_minimized = minimized;
+            view->sync_embedded_visibility();
+            if (!minimized && view->controller) {
+                view->controller->NotifyParentWindowPositionChanged();
+            }
+        }
+        return result;
+    }
+
+    if (message == WM_SHOWWINDOW) {
+        const LRESULT result = DefSubclassProc(hwnd, message, w_param, l_param);
+        const bool hidden = (w_param == FALSE);
+        for (const auto &view : snapshot_attached_views(entry)) {
+            if (!view->embedded) continue;
+            view->parent_hidden = hidden;
+            view->sync_embedded_visibility();
+        }
+        return result;
+    }
+
+    if (message == WM_NCDESTROY) {
+        const auto active = snapshot_attached_views(entry);
+        AcquireSRWLockExclusive(&g_parent_subclasses_lock);
+        g_parent_subclasses.erase(hwnd);
+        ReleaseSRWLockExclusive(&g_parent_subclasses_lock);
+        for (const auto &view : active) {
+            view->detach_embedded_host(false);
+        }
+        RemoveWindowSubclass(hwnd, &parent_host_subclass_proc, subclass_id);
+        delete entry;
+        return DefSubclassProc(hwnd, message, w_param, l_param);
+    }
+
+    return DefSubclassProc(hwnd, message, w_param, l_param);
+}
+
+void register_parent_subclass(HWND parent, const std::shared_ptr<ktn::webview2::State> &state) {
+    if (!parent || !state || !IsWindow(parent)) return;
+    const LONG_PTR style = GetWindowLongPtrW(parent, GWL_STYLE);
+    if ((style & WS_CLIPCHILDREN) == 0) {
+        SetWindowLongPtrW(parent, GWL_STYLE, style | WS_CLIPCHILDREN);
+    }
+
+    ParentHostSubclass *entry = nullptr;
+    bool needs_install = false;
+    AcquireSRWLockExclusive(&g_parent_subclasses_lock);
+    auto found = g_parent_subclasses.find(parent);
+    if (found == g_parent_subclasses.end()) {
+        entry = new ParentHostSubclass();
+        entry->parent = parent;
+        g_parent_subclasses.emplace(parent, entry);
+        needs_install = true;
+    } else {
+        entry = found->second;
+    }
+    const bool already_present = std::any_of(
+        entry->views.begin(),
+        entry->views.end(),
+        [&state](const std::weak_ptr<ktn::webview2::State> &existing) {
+            auto locked = existing.lock();
+            return locked && locked.get() == state.get();
+        }
+    );
+    if (!already_present) {
+        entry->views.push_back(state);
+    }
+    ReleaseSRWLockExclusive(&g_parent_subclasses_lock);
+
+    if (needs_install &&
+        !SetWindowSubclass(parent, &parent_host_subclass_proc, kParentSubclassId, reinterpret_cast<DWORD_PTR>(entry))) {
+        AcquireSRWLockExclusive(&g_parent_subclasses_lock);
+        g_parent_subclasses.erase(parent);
+        ReleaseSRWLockExclusive(&g_parent_subclasses_lock);
+        delete entry;
+    }
+}
+
+void unregister_parent_subclass(HWND parent, const ktn::webview2::State *state) {
+    if (!parent || !state) return;
+    ParentHostSubclass *to_remove = nullptr;
+    AcquireSRWLockExclusive(&g_parent_subclasses_lock);
+    auto found = g_parent_subclasses.find(parent);
+    if (found != g_parent_subclasses.end()) {
+        ParentHostSubclass *entry = found->second;
+        auto it = entry->views.begin();
+        while (it != entry->views.end()) {
+            auto locked = it->lock();
+            if (!locked || locked.get() == state) {
+                it = entry->views.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (entry->views.empty()) {
+            g_parent_subclasses.erase(found);
+            to_remove = entry;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_parent_subclasses_lock);
+
+    if (to_remove) {
+        if (IsWindow(parent)) {
+            RemoveWindowSubclass(parent, &parent_host_subclass_proc, kParentSubclassId);
+        }
+        delete to_remove;
+    }
+}
+
 } // namespace
 
 namespace ktn::webview2 {
@@ -366,9 +707,70 @@ void State::refresh() {
 }
 
 void State::apply_bounds() {
+    if (embedded && embedded_host && parent_window && IsWindow(parent_window)) {
+        RECT client_rect{};
+        GetClientRect(parent_window, &client_rect);
+        const double scale_x = (embedded_root_w > 0 && client_rect.right > 0)
+            ? static_cast<double>(client_rect.right) / static_cast<double>(embedded_root_w)
+            : 1.0;
+        const double scale_y = (embedded_root_h > 0 && client_rect.bottom > 0)
+            ? static_cast<double>(client_rect.bottom) / static_cast<double>(embedded_root_h)
+            : 1.0;
+
+        const int host_x = static_cast<int>(std::lround(embedded_left * scale_x));
+        const int host_y = static_cast<int>(std::lround(embedded_top * scale_y));
+        const int host_w = std::max(0, static_cast<int>(std::lround(embedded_width * scale_x)));
+        const int host_h = std::max(0, static_cast<int>(std::lround(embedded_height * scale_y)));
+        const int ctrl_x = static_cast<int>(std::lround(embedded_content_x * scale_x));
+        const int ctrl_y = static_cast<int>(std::lround(embedded_content_y * scale_y));
+        const int ctrl_w = std::max(0, static_cast<int>(std::lround(embedded_content_w * scale_x)));
+        const int ctrl_h = std::max(0, static_cast<int>(std::lround(embedded_content_h * scale_y)));
+
+        const RECT host_rect{host_x, host_y, host_x + host_w, host_y + host_h};
+        const RECT ctrl_bounds{ctrl_x, ctrl_y, ctrl_x + ctrl_w, ctrl_y + ctrl_h};
+        const bool has_area = host_w > 0 && host_h > 0;
+        const bool should_show =
+            embedded_visible && !parent_minimized && !parent_hidden && has_area && controller != nullptr;
+
+        if (controller &&
+            (!applied_embedded_state || !rect_equals(applied_controller_bounds, ctrl_bounds))) {
+            controller->put_Bounds(ctrl_bounds);
+            applied_controller_bounds = ctrl_bounds;
+        }
+
+        bool geometry_or_visibility_changed = false;
+        if (!applied_embedded_state ||
+            !rect_equals(applied_host_rect, host_rect) ||
+            applied_controller_visible != should_show) {
+            UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
+            flags |= should_show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+            SetWindowPos(embedded_host, nullptr, host_x, host_y, host_w, host_h, flags);
+            applied_host_rect = host_rect;
+            geometry_or_visibility_changed = true;
+        }
+
+        if (controller && (!applied_embedded_state || applied_controller_visible != should_show)) {
+            controller->put_IsVisible(should_show ? TRUE : FALSE);
+            applied_controller_visible = should_show;
+        }
+
+        if (controller && should_show && geometry_or_visibility_changed) {
+            controller->NotifyParentWindowPositionChanged();
+        }
+        if (controller) {
+            applied_embedded_state = true;
+        }
+        return;
+    }
+
     const int safe_width = width > 0 ? width : 1;
     const int safe_height = height > 0 ? height : 1;
-    if (host) {
+    if (!host) {
+        host = create_offscreen_host_window();
+    }
+    if (host && (!offscreen_host_shown ||
+                 applied_offscreen_width != safe_width ||
+                 applied_offscreen_height != safe_height)) {
         SetWindowPos(
             host,
             nullptr,
@@ -376,13 +778,90 @@ void State::apply_bounds() {
             -32000,
             safe_width,
             safe_height,
-            SWP_NOACTIVATE | SWP_NOZORDER
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW
         );
+        offscreen_host_shown = true;
     }
     if (!controller) return;
-    RECT bounds{0, 0, safe_width, safe_height};
-    controller->put_Bounds(bounds);
-    controller->put_IsVisible(TRUE);
+    if (applied_offscreen_width != safe_width || applied_offscreen_height != safe_height) {
+        RECT bounds{0, 0, safe_width, safe_height};
+        controller->put_Bounds(bounds);
+        applied_offscreen_width = safe_width;
+        applied_offscreen_height = safe_height;
+    }
+    if (!applied_controller_visible) {
+        controller->put_IsVisible(TRUE);
+        applied_controller_visible = true;
+    }
+}
+
+void State::sync_embedded_visibility() {
+    if (!embedded) return;
+    apply_bounds();
+}
+
+bool State::attach_embedded_host(HWND parent) {
+    if (closed || !parent || !IsWindow(parent)) return false;
+    if (embedded && parent_window == parent && embedded_host && IsWindow(embedded_host)) {
+        return true;
+    }
+    if (embedded || embedded_host || parent_window) {
+        detach_embedded_host(false);
+    }
+    HWND child = create_embedded_container_window(parent, this);
+    if (!child) return false;
+
+    embedded_host = child;
+    parent_window = parent;
+    embedded = true;
+    parent_minimized = IsIconic(parent) != FALSE;
+    parent_hidden = !IsWindowVisible(parent);
+    applied_embedded_state = false;
+    applied_controller_visible = false;
+    register_parent_subclass(parent, shared_from_this());
+
+    if (host && offscreen_host_shown) {
+        ShowWindow(host, SW_HIDE);
+        offscreen_host_shown = false;
+    }
+    if (controller) {
+        controller->put_ParentWindow(embedded_host);
+        apply_bounds();
+        controller->NotifyParentWindowPositionChanged();
+    } else {
+        apply_bounds();
+    }
+    return true;
+}
+
+void State::detach_embedded_host(bool restore_offscreen_host) {
+    if (!embedded && !embedded_host && !parent_window) return;
+    HWND prev_parent = parent_window;
+    HWND prev_embedded = embedded_host;
+
+    restore_focus_to_parent(prev_parent, prev_embedded);
+    unregister_parent_subclass(prev_parent, this);
+
+    parent_window = nullptr;
+    embedded = false;
+    applied_embedded_state = false;
+
+    if (controller) {
+        controller->put_IsVisible(FALSE);
+        applied_controller_visible = false;
+        if (restore_offscreen_host && !closed) {
+            if (!host) host = create_offscreen_host_window();
+            if (host) {
+                controller->put_ParentWindow(host);
+            }
+        }
+    }
+
+    if (prev_embedded) {
+        SetWindowLongPtrW(prev_embedded, GWLP_USERDATA, 0);
+        embedded_host = nullptr;
+        DestroyWindow(prev_embedded);
+    }
 }
 
 void State::remove_handlers() {
@@ -402,17 +881,29 @@ void State::remove_handlers() {
 }
 
 void State::close() {
-    if (closed && !webview && !controller && !environment) return;
+    if (closed && !webview && !controller && !environment && !embedded_host && !host) return;
     closed = true;
     state_callback = nullptr;
     user_data = nullptr;
     remove_handlers();
+    HWND prev_parent = parent_window;
+    HWND prev_embedded = embedded_host;
+    restore_focus_to_parent(prev_parent, prev_embedded);
+    unregister_parent_subclass(prev_parent, this);
+    parent_window = nullptr;
+    embedded = false;
+    applied_embedded_state = false;
     if (controller) controller->Close();
     release_com(webview);
     release_com(controller);
     release_com(environment);
     if (delete_user_data_on_close && !user_data_folder.empty()) {
         delete_directory_recursive(user_data_folder);
+    }
+    if (prev_embedded) {
+        SetWindowLongPtrW(prev_embedded, GWLP_USERDATA, 0);
+        embedded_host = nullptr;
+        DestroyWindow(prev_embedded);
     }
     if (host) {
         DestroyWindow(host);
@@ -422,6 +913,10 @@ void State::close() {
     loading = false;
     capture_in_flight = false;
     frame_ready = false;
+    offscreen_host_shown = false;
+    applied_controller_visible = false;
+    applied_offscreen_width = 0;
+    applied_offscreen_height = 0;
 }
 
 } // namespace ktn::webview2
@@ -472,11 +967,53 @@ void ktn_webview2_pump_events(void) {
     }
 }
 
+void *ktn_webview2_find_host_window(void) {
+    const DWORD tid = GetCurrentThreadId();
+    if (HWND active = GetActiveWindow()) {
+        HWND root = GetAncestor(active, GA_ROOT);
+        if (is_valid_top_level_host(root, tid) && (is_sdl_window(root) || IsWindowVisible(root))) {
+            return root;
+        }
+    }
+    if (HWND focused = GetFocus()) {
+        HWND root = GetAncestor(focused, GA_ROOT);
+        if (is_valid_top_level_host(root, tid) && (is_sdl_window(root) || IsWindowVisible(root))) {
+            return root;
+        }
+    }
+    ThreadHostSearch search{};
+    search.thread_id = tid;
+    EnumThreadWindows(tid, &enum_thread_host_windows, reinterpret_cast<LPARAM>(&search));
+    if (search.visible_sdl) return search.visible_sdl;
+    if (search.any_sdl) return search.any_sdl;
+    return search.visible_other;
+}
+
 KtnWebView2 *ktn_webview2_create(
     int javascript_enabled,
     const char *user_agent,
     int profile_mode,
     const char *profile_name,
+    KtnWebView2StateCallback state_callback,
+    void *user_data
+) {
+    return ktn_webview2_create_in_host(
+        javascript_enabled,
+        user_agent,
+        profile_mode,
+        profile_name,
+        nullptr,
+        state_callback,
+        user_data
+    );
+}
+
+KtnWebView2 *ktn_webview2_create_in_host(
+    int javascript_enabled,
+    const char *user_agent,
+    int profile_mode,
+    const char *profile_name,
+    void *parent_hwnd,
     KtnWebView2StateCallback state_callback,
     void *user_data
 ) {
@@ -504,28 +1041,25 @@ KtnWebView2 *ktn_webview2_create(
         return result.release();
     }
 
-    state->host = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"STATIC",
-        L"WebView KMP WebView2",
-        WS_POPUP,
-        -32000,
-        -32000,
-        1,
-        1,
-        nullptr,
-        nullptr,
-        GetModuleHandleW(nullptr),
-        nullptr
-    );
-    if (!state->host) {
-        state->error = hresult_text(
-            "CreateWindowExW",
-            HRESULT_FROM_WIN32(GetLastError())
-        );
-        return result.release();
+    HWND parent = static_cast<HWND>(parent_hwnd);
+    if (parent && IsWindow(parent)) {
+        if (!state->attach_embedded_host(parent)) {
+            state->error = hresult_text(
+                "CreateWindowExW",
+                HRESULT_FROM_WIN32(GetLastError())
+            );
+            return result.release();
+        }
+    } else {
+        state->host = create_offscreen_host_window();
+        if (!state->host) {
+            state->error = hresult_text(
+                "CreateWindowExW",
+                HRESULT_FROM_WIN32(GetLastError())
+            );
+            return result.release();
+        }
     }
-    ShowWindow(state->host, SW_SHOWNOACTIVATE);
 
     state->loader = load_webview2_loader();
     if (!state->loader) {
@@ -545,6 +1079,53 @@ KtnWebView2 *ktn_webview2_create(
         state->error = hresult_text("CreateCoreWebView2EnvironmentWithOptions", create_result);
     }
     return result.release();
+}
+
+int ktn_webview2_attach_native_host(
+    KtnWebView2 *view,
+    void *parent_hwnd
+) {
+    const auto state = state_of(view);
+    if (!state || state->closed) return 0;
+    return state->attach_embedded_host(static_cast<HWND>(parent_hwnd)) ? 1 : 0;
+}
+
+void ktn_webview2_set_native_bounds(
+    KtnWebView2 *view,
+    int left,
+    int top,
+    int width,
+    int height,
+    int content_offset_x,
+    int content_offset_y,
+    int content_width,
+    int content_height,
+    int root_width,
+    int root_height,
+    int visible
+) {
+    const auto state = state_of(view);
+    if (!state || state->closed) return;
+    state->embedded_left = left;
+    state->embedded_top = top;
+    state->embedded_width = width;
+    state->embedded_height = height;
+    state->embedded_content_x = content_offset_x;
+    state->embedded_content_y = content_offset_y;
+    state->embedded_content_w = content_width;
+    state->embedded_content_h = content_height;
+    state->embedded_root_w = root_width;
+    state->embedded_root_h = root_height;
+    state->embedded_visible = visible != 0;
+    if (state->embedded) {
+        state->apply_bounds();
+    }
+}
+
+void ktn_webview2_detach_native_host(KtnWebView2 *view) {
+    const auto state = state_of(view);
+    if (!state) return;
+    state->detach_embedded_host(true);
 }
 
 void ktn_webview2_destroy(KtnWebView2 *view) {

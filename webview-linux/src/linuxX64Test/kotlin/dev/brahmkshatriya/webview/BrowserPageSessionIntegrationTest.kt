@@ -24,16 +24,16 @@ class BrowserPageSessionIntegrationTest {
     @Test
     fun chromiumControlsNavigationStateAndJavaScript(): Unit = runBlocking {
         val executable = findTestExecutable(listOf("google-chrome-stable", "chromium")) ?: return@runBlocking
-        withHeadlessBrowser(LinuxTestBrowser.Chromium, executable) { session ->
-            verifyPageSession(session)
+        withHeadlessBrowser(LinuxTestBrowser.Chromium, executable) { session, messages ->
+            verifyPageSession(session, messages)
         }
     }
 
     @Test
     fun firefoxControlsNavigationStateAndJavaScript(): Unit = runBlocking {
         val executable = findTestExecutable(listOf("firefox", "firefox-developer-edition")) ?: return@runBlocking
-        withHeadlessBrowser(LinuxTestBrowser.Firefox, executable) { session ->
-            verifyPageSession(session)
+        withHeadlessBrowser(LinuxTestBrowser.Firefox, executable) { session, messages ->
+            verifyPageSession(session, messages)
         }
     }
 }
@@ -43,7 +43,10 @@ private enum class LinuxTestBrowser {
     Firefox,
 }
 
-private suspend fun verifyPageSession(session: BrowserPageSession) {
+private suspend fun verifyPageSession(
+    session: BrowserPageSession,
+    messages: MutableList<String>,
+) {
     val harness =
         object : WebViewControllerTestHarness {
             override suspend fun navigate(url: String, headers: Map<String, String>): Unit =
@@ -81,6 +84,42 @@ private suspend fun verifyPageSession(session: BrowserPageSession) {
         verifyCookieStore(session, baseUrl)
     }
     verifyUserScripts(session)
+    verifyWebMessaging(session, messages)
+}
+
+private suspend fun verifyWebMessaging(
+    session: BrowserPageSession,
+    messages: MutableList<String>,
+) {
+    messages.clear()
+    session.enableMessaging()
+    val url =
+        "data:text/html,<title>Messaging</title><body><script>" +
+            "window.webviewKmp.onmessage = e => { window.hostMsg = e.data; window.webviewKmp.postMessage('echo:' + e.data); };" +
+            "window.webviewKmp.postMessage('ready');" +
+            "</script></body>"
+    session.navigate(url)
+    awaitPage(session) { it.url == url && !it.isLoading }
+    awaitMessage(session, messages) { "ready" in it }
+    session.postMessage("ping-host")
+    awaitMessage(session, messages) { "echo:ping-host" in it }
+    assertEquals(
+        JavaScriptResult.Value("\"ping-host\""),
+        session.evaluateJavaScript("window.hostMsg"),
+    )
+}
+
+private suspend fun awaitMessage(
+    session: BrowserPageSession,
+    messages: List<String>,
+    predicate: (List<String>) -> Boolean,
+) {
+    repeat(60) {
+        session.snapshot()
+        if (predicate(messages)) return
+        delay(50.milliseconds)
+    }
+    error("Timed out waiting for web message; received=$messages")
 }
 
 private suspend fun verifyUserScripts(session: BrowserPageSession) {
@@ -176,7 +215,7 @@ private suspend fun awaitPage(
 private suspend fun withHeadlessBrowser(
     browser: LinuxTestBrowser,
     executable: String,
-    block: suspend (BrowserPageSession) -> Unit,
+    block: suspend (BrowserPageSession, MutableList<String>) -> Unit,
 ) {
     val port = allocateLoopbackPort()
     val root = "/tmp/webview-kmp-page-test-${browser.name.lowercase()}-${getpid()}-$port"
@@ -209,13 +248,14 @@ private suspend fun withHeadlessBrowser(
     ) { "Could not launch $browser test browser" }
 
     var session: BrowserPageSession? = null
+    val messages = mutableListOf<String>()
     try {
         session =
             when (browser) {
-                LinuxTestBrowser.Chromium -> connectChromiumPageSession(port)
-                LinuxTestBrowser.Firefox -> connectFirefoxPageSession(port)
+                LinuxTestBrowser.Chromium -> connectChromiumPageSession(port, onMessage = messages::add)
+                LinuxTestBrowser.Firefox -> connectFirefoxPageSession(port, onMessage = messages::add)
             }
-        block(session)
+        block(session, messages)
     } finally {
         session?.close()
         system("kill $(cat ${testShellQuote(pidFile)}) 2>/dev/null || true")

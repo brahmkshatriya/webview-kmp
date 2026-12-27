@@ -33,6 +33,8 @@ import dev.brahmkshatriya.webview.internal.wpe.ktn_wpe_webview_pointer_motion
 import dev.brahmkshatriya.webview.internal.wpe.ktn_wpe_webview_progress
 import dev.brahmkshatriya.webview.internal.wpe.ktn_wpe_webview_reload
 import dev.brahmkshatriya.webview.internal.wpe.ktn_wpe_webview_render
+import dev.brahmkshatriya.webview.internal.wpe.ktn_wpe_webview_runtime_available
+import dev.brahmkshatriya.webview.internal.wpe.ktn_wpe_webview_runtime_status
 import dev.brahmkshatriya.webview.internal.wpe.ktn_wpe_webview_scroll
 import dev.brahmkshatriya.webview.internal.wpe.ktn_wpe_webview_set_cookie
 import dev.brahmkshatriya.webview.internal.wpe.ktn_wpe_webview_set_focused
@@ -102,9 +104,23 @@ public object SystemWebViewBackend : WebViewBackendProvider {
             WebViewCapability.WebMessaging,
         )
 
-    override fun availability(): WebViewBackendAvailability = WebViewBackendAvailability.Available
+    override fun availability(): WebViewBackendAvailability =
+        if (ktn_wpe_webview_runtime_available() != 0) {
+            WebViewBackendAvailability.Available
+        } else {
+            WebViewBackendAvailability.Unavailable(
+                ktn_wpe_webview_runtime_status()?.toKString()?.takeIf(String::isNotBlank)
+                    ?: "WPE WebKit runtime (libWPEWebKit-2.0.so.1) is not installed",
+            )
+        }
 
-    override fun create(config: WebViewConfig): WebViewController = SystemWebViewController(config)
+    override fun create(config: WebViewConfig): WebViewController {
+        val currentAvailability = availability()
+        if (currentAvailability is WebViewBackendAvailability.Unavailable) {
+            throw IllegalStateException(currentAvailability.reason)
+        }
+        return SystemWebViewController(config)
+    }
 
     override suspend fun deleteProfile(profile: WebViewProfile) {
         if (profile !is WebViewProfile.Persistent) return

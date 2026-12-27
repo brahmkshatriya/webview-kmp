@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <commctrl.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <wincodec.h>
@@ -83,6 +84,8 @@ private:
 
 struct State : std::enable_shared_from_this<State> {
     HWND host = nullptr;
+    HWND parent_window = nullptr;
+    HWND embedded_host = nullptr;
     HMODULE loader = nullptr;
     ICoreWebView2Environment *environment = nullptr;
     ICoreWebView2Controller *controller = nullptr;
@@ -98,6 +101,28 @@ struct State : std::enable_shared_from_this<State> {
     bool loading = false;
     bool com_initialized = false;
     bool javascript_enabled = true;
+    bool embedded = false;
+    bool embedded_visible = false;
+    bool parent_minimized = false;
+    bool parent_hidden = false;
+    int embedded_left = 0;
+    int embedded_top = 0;
+    int embedded_width = 0;
+    int embedded_height = 0;
+    int embedded_content_x = 0;
+    int embedded_content_y = 0;
+    int embedded_content_w = 0;
+    int embedded_content_h = 0;
+    int embedded_root_w = 0;
+    int embedded_root_h = 0;
+    bool applied_embedded_state = false;
+    RECT applied_host_rect{};
+    RECT applied_controller_bounds{};
+    bool applied_controller_visible = false;
+    int applied_offscreen_width = 0;
+    int applied_offscreen_height = 0;
+    bool offscreen_host_shown = false;
+    unsigned int pressed_buttons = 0;
     int width = 1;
     int height = 1;
     std::vector<unsigned char> frame;
@@ -132,10 +157,14 @@ struct State : std::enable_shared_from_this<State> {
 
     ~State();
 
+    HWND active_host_hwnd() const { return embedded_host ? embedded_host : host; }
     void notify();
     void set_error(const std::string &message);
     void refresh();
     void apply_bounds();
+    void sync_embedded_visibility();
+    bool attach_embedded_host(HWND parent);
+    void detach_embedded_host(bool restore_offscreen_host);
     void remove_handlers();
     void close();
 };
