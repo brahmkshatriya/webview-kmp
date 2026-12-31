@@ -133,6 +133,26 @@ WPARAM mouse_modifiers(unsigned int modifiers, unsigned int pressed_buttons) {
     return result;
 }
 
+bool is_printable_key(long long key) {
+    if (compose_key_to_ascii_lower(key) != 0) return true;
+    switch (key) {
+        case 27: // '-'
+        case 24: // '='
+        case 43: // ','
+        case 47: // '.'
+        case 44: // '/'
+        case 41: // ';'
+        case 39: // '\''
+        case 42: // '\\'
+        case 33: // '['
+        case 30: // ']'
+        case 50: // '`'
+            return true;
+        default:
+            return false;
+    }
+}
+
 UINT virtual_key(long long key) {
     if (const char ascii = compose_key_to_ascii_lower(key)) {
         if (ascii >= 'a' && ascii <= 'z') return static_cast<UINT>(ascii - 'a' + 'A');
@@ -355,9 +375,20 @@ void ktn_webview2_key(
     HWND input = input_window_of(view);
     if (!input) return;
 
-    const bool has_command_modifier = (modifiers & (1u | 4u | 8u)) != 0;
-    if (pressed && code_point && !has_command_modifier) {
-        PostMessageW(input, WM_CHAR, static_cast<WPARAM>(code_point), 1);
+    // SDL emits a physical key event (code_point == 0) followed by SDL_TEXTINPUT (code_point != 0).
+    // Posting WM_KEYDOWN for printable keys lets TranslateMessage synthesize a second WM_CHAR.
+    // Treat Ctrl+Alt as AltGr text input rather than a command shortcut.
+    const bool control_shortcut = (modifiers & 1u) != 0 && (modifiers & 4u) == 0;
+    const bool alt_shortcut = (modifiers & 4u) != 0 && (modifiers & 1u) == 0;
+    const bool meta_shortcut = (modifiers & 8u) != 0;
+    const bool has_command_modifier = control_shortcut || alt_shortcut || meta_shortcut;
+    if (code_point && !has_command_modifier) {
+        if (pressed) {
+            PostMessageW(input, WM_CHAR, static_cast<WPARAM>(code_point), 1);
+        }
+        return;
+    }
+    if (!code_point && is_printable_key(compose_key) && !has_command_modifier) {
         return;
     }
 

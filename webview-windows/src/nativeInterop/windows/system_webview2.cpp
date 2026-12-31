@@ -732,26 +732,41 @@ void State::apply_bounds() {
         const bool should_show =
             embedded_visible && !parent_minimized && !parent_hidden && has_area && controller != nullptr;
 
+        if (controller && !should_show &&
+            (!applied_embedded_state || applied_controller_visible)) {
+            controller->put_IsVisible(FALSE);
+            applied_controller_visible = false;
+        }
+
+        bool geometry_or_visibility_changed = false;
+        if (!applied_embedded_state ||
+            !rect_equals(applied_host_rect, host_rect) ||
+            applied_host_visible != should_show) {
+            UINT flags = SWP_NOACTIVATE;
+            HWND insert_after = nullptr;
+            if (should_show) {
+                flags |= SWP_SHOWWINDOW;
+                insert_after = HWND_TOP;
+            } else {
+                flags |= SWP_HIDEWINDOW | SWP_NOZORDER;
+            }
+            SetWindowPos(embedded_host, insert_after, host_x, host_y, host_w, host_h, flags);
+            applied_host_rect = host_rect;
+            applied_host_visible = should_show;
+            geometry_or_visibility_changed = true;
+        }
+
         if (controller &&
             (!applied_embedded_state || !rect_equals(applied_controller_bounds, ctrl_bounds))) {
             controller->put_Bounds(ctrl_bounds);
             applied_controller_bounds = ctrl_bounds;
         }
 
-        bool geometry_or_visibility_changed = false;
-        if (!applied_embedded_state ||
-            !rect_equals(applied_host_rect, host_rect) ||
-            applied_controller_visible != should_show) {
-            UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
-            flags |= should_show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
-            SetWindowPos(embedded_host, nullptr, host_x, host_y, host_w, host_h, flags);
-            applied_host_rect = host_rect;
+        if (controller && should_show &&
+            (!applied_embedded_state || !applied_controller_visible)) {
+            controller->put_IsVisible(TRUE);
+            applied_controller_visible = true;
             geometry_or_visibility_changed = true;
-        }
-
-        if (controller && (!applied_embedded_state || applied_controller_visible != should_show)) {
-            controller->put_IsVisible(should_show ? TRUE : FALSE);
-            applied_controller_visible = should_show;
         }
 
         if (controller && should_show && geometry_or_visibility_changed) {
@@ -817,6 +832,7 @@ bool State::attach_embedded_host(HWND parent) {
     parent_minimized = IsIconic(parent) != FALSE;
     parent_hidden = !IsWindowVisible(parent);
     applied_embedded_state = false;
+    applied_host_visible = false;
     applied_controller_visible = false;
     register_parent_subclass(parent, shared_from_this());
 
@@ -845,6 +861,7 @@ void State::detach_embedded_host(bool restore_offscreen_host) {
     parent_window = nullptr;
     embedded = false;
     applied_embedded_state = false;
+    applied_host_visible = false;
 
     if (controller) {
         controller->put_IsVisible(FALSE);
@@ -893,6 +910,7 @@ void State::close() {
     parent_window = nullptr;
     embedded = false;
     applied_embedded_state = false;
+    applied_host_visible = false;
     if (controller) controller->Close();
     release_com(webview);
     release_com(controller);
@@ -914,6 +932,7 @@ void State::close() {
     capture_in_flight = false;
     frame_ready = false;
     offscreen_host_shown = false;
+    applied_host_visible = false;
     applied_controller_visible = false;
     applied_offscreen_width = 0;
     applied_offscreen_height = 0;

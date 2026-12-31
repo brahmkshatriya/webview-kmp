@@ -118,6 +118,7 @@ struct State : std::enable_shared_from_this<State> {
     bool applied_embedded_state = false;
     RECT applied_host_rect{};
     RECT applied_controller_bounds{};
+    bool applied_host_visible = false;
     bool applied_controller_visible = false;
     int applied_offscreen_width = 0;
     int applied_offscreen_height = 0;

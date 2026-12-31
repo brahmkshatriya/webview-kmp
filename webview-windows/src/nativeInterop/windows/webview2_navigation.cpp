@@ -294,6 +294,12 @@ public:
 
         controller->AddRef();
         state->controller = controller;
+        if (HWND target_host = state->active_host_hwnd(); target_host && IsWindow(target_host)) {
+            HWND current_parent = nullptr;
+            if (FAILED(controller->get_ParentWindow(&current_parent)) || current_parent != target_host) {
+                controller->put_ParentWindow(target_host);
+            }
+        }
         const HRESULT result = controller->get_CoreWebView2(&state->webview);
         if (FAILED(result) || !state->webview) {
             state->set_error(hresult_text("get_CoreWebView2", result));
@@ -304,6 +310,7 @@ public:
         register_webview_handlers(state);
 
         state->applied_embedded_state = false;
+        state->applied_host_visible = false;
         state->applied_offscreen_width = 0;
         state->applied_offscreen_height = 0;
         state->applied_controller_visible = false;
